@@ -154,10 +154,18 @@ void dispatch(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineState> 
             threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
 }
 
-void check_errors(Index errors) {
-    if (errors & 2) {
-        throw std::runtime_error("Metal solver found an unsupported or nonfinite boundary or junction flux");
+std::vector<State<double>> read_states_as_double(id<MTLBuffer> buf, std::size_t count) {
+    const auto* raw = contents<State<float>>(buf);
+    std::vector<State<double>> out;
+    out.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        out.push_back({static_cast<double>(raw[i].area),
+                       static_cast<double>(raw[i].discharge)});
     }
+    return out;
+}
+
+void check_errors(Index errors) {
     if (errors & 8) {
         throw std::runtime_error("Metal SSPRK2 stage produced a nonfinite hydraulic state or negative area");
     }
@@ -376,6 +384,31 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                     throw std::runtime_error("Metal command batch failed: " + error_text([commands error]));
                 }
                 result.gpu_seconds += [commands GPUEndTime] - [commands GPUStartTime];
+                if (*errors & 2) {
+                    const Index failing_step = clock->steps > 0 ? clock->steps - 1 : 0;
+                    id<MTLBuffer> active_in = buffers[(failing_step & 1) ? state_out_slot : state_in_slot];
+                    const double t0 = static_cast<double>(clock->forcing_time);
+                    std::string detail;
+                    if (second_order) {
+                        detail = describe_flux_failure(
+                            input, read_states_as_double(buffers[rk_base_slot], input.cells.size()), t0);
+                        if (detail.find("no failing boundary or junction port") != std::string::npos) {
+                            detail = describe_flux_failure(
+                                input, read_states_as_double(buffers[rk_stage_slot], input.cells.size()),
+                                t0 + static_cast<double>(clock->dt));
+                        }
+                        if (detail.find("no failing boundary or junction port") != std::string::npos) {
+                            detail = describe_flux_failure(
+                                input, read_states_as_double(active_in, input.cells.size()), t0);
+                        }
+                    } else {
+                        detail = describe_flux_failure(
+                            input, read_states_as_double(active_in, input.cells.size()), t0);
+                    }
+                    throw std::runtime_error(
+                        "Metal solver found an unsupported or nonfinite boundary or junction flux (" +
+                        detail + ")");
+                }
                 check_errors(*errors);
                 if (clock->interval < interval_count && clock->steps == previous_steps) {
                     throw std::runtime_error("Metal command batch did not advance the simulation");

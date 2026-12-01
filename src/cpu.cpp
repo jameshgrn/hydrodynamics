@@ -80,6 +80,25 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
         return std::isfinite(flux.mass) && std::isfinite(flux.momentum);
     };
 
+    const auto throw_flux_failure = [&](const std::vector<State<T>>& state_in,
+                                        double failure_time) -> void {
+        std::vector<State<double>> state_double;
+        const std::vector<State<double>>* state_ptr = nullptr;
+        if constexpr (std::is_same_v<T, double>) {
+            state_ptr = &state_in;
+        } else {
+            state_double.reserve(state_in.size());
+            for (const auto& s : state_in) {
+                state_double.push_back({static_cast<double>(s.area),
+                                        static_cast<double>(s.discharge)});
+            }
+            state_ptr = &state_double;
+        }
+        throw std::runtime_error(
+            "CPU solver found an unsupported or nonfinite boundary or junction flux (" +
+            describe_flux_failure(input, *state_ptr, failure_time) + ")");
+    };
+
     const auto cell_fluxes = [&](std::size_t i) -> std::pair<PortFlux<T>, PortFlux<T>> {
         const auto links = input.links[i];
         const auto left = is_port(links.left) ? ports[links.left & ~port_bit] :
@@ -134,7 +153,8 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
         });
     };
 
-    const auto compute_muscl_fluxes = [&](T forcing_time, T state_dt) {
+    const auto compute_muscl_fluxes = [&](const std::vector<State<T>>& state_in,
+                                            T forcing_time, double forcing_time_d, T state_dt) {
         std::fill(invalid_ports.begin(), invalid_ports.end(), 0);
         run_tiles(tiles, [&](std::size_t tile) {
             const auto begin = tile * count / tiles;
@@ -188,7 +208,7 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
         });
         if (std::any_of(invalid_ports.begin(), invalid_ports.end(),
                         [](unsigned char v) { return v != 0; })) {
-            throw std::runtime_error("CPU solver found an unsupported or nonfinite boundary or junction flux");
+            throw_flux_failure(state_in, forcing_time_d);
         }
         accumulate_volumes(0.5 * state_dt);
     };
@@ -224,7 +244,7 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                 });
 
                 compute_reconstructions(base);
-                compute_muscl_fluxes(static_cast<T>(time), state_dt);
+                compute_muscl_fluxes(base, static_cast<T>(time), time, state_dt);
 
                 std::fill(invalid_rk_cells.begin(), invalid_rk_cells.end(), 0);
                 run_tiles(tiles, [&](std::size_t tile) {
@@ -248,7 +268,7 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                 }
 
                 compute_reconstructions(stage);
-                compute_muscl_fluxes(static_cast<T>(time + dt), state_dt);
+                compute_muscl_fluxes(stage, static_cast<T>(time + dt), time + dt, state_dt);
 
                 std::fill(invalid_rk_cells.begin(), invalid_rk_cells.end(), 0);
                 std::fill(invalid_cells.begin(), invalid_cells.end(), count);
@@ -343,7 +363,7 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
 
                 if (std::any_of(invalid_ports.begin(), invalid_ports.end(),
                                 [](unsigned char v) { return v != 0; })) {
-                    throw std::runtime_error("CPU solver found an unsupported or nonfinite boundary or junction flux");
+                    throw_flux_failure(current, time);
                 }
 
                 dt = choose_dt(time, target);

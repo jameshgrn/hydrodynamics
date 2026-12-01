@@ -46,6 +46,7 @@ struct Result {
 // Run only validated cases. Both implementations clip steps at output times.
 void set_cfl_lengths(Case& input);
 void validate(const Case& input, const Options& options);
+std::string describe_flux_failure(const Case& input, const std::vector<State<double>>& state, double time);
 std::vector<double> sample_times(const Options& options);
 enum class Scheme { first_order, second_order };
 Result solve_cpu(const Case& input, const Options& options, Scheme scheme = Scheme::first_order);
