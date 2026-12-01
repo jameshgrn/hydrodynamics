@@ -110,6 +110,9 @@ Arguments parse(int argc, char** argv) {
             args.options.cpu_threads = number<unsigned>(value, flag);
         } else if (flag == "--batch-steps" && !verification) {
             args.options.batch_steps = number<unsigned>(value, flag);
+            if (args.options.batch_steps == 0) {
+                throw std::invalid_argument("batch steps must be positive");
+            }
         } else if (flag == "--output" && run) {
             args.output = value;
         } else if (flag == "--output-dir" && benchmark) {

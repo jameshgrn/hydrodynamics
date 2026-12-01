@@ -25,7 +25,7 @@ struct Options {
     double max_step = 180.0;
     double cfl = 0.45;
     unsigned cpu_threads = 0;
-    unsigned batch_steps = 64;
+    unsigned batch_steps = 0;
 };
 
 struct Sample {

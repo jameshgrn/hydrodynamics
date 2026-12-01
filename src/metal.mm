@@ -16,7 +16,7 @@ enum BufferSlot : Index {
     cell_slot, link_slot, port_slot, boundary_slot, junction_slot,
     state_in_slot, state_out_slot, flux_slot, options_slot, clock_slot,
     partial_slot, interval_slot, volume_slot, gauge_slot, sample_slot, error_slot,
-    rk_base_slot, rk_stage_slot, reconstruction_slot, boundary_sample_slot,
+    rk_base_slot, rk_stage_slot, boundary_sample_slot,
     area_err_in_slot, area_err_out_slot, rk_delta_area_slot,
     buffer_count, rk_phase_slot = buffer_count
 };
@@ -63,7 +63,6 @@ static_assert(sizeof(Cell<float>) == 24 && sizeof(State<float>) == 8);
 static_assert(sizeof(Links) == 8 && sizeof(Port) == 8 && sizeof(Junction) == 12);
 static_assert(sizeof(Boundary<float>) == 32 && sizeof(BoundarySample<float>) == 8);
 static_assert(sizeof(PortFlux<float>) == 8);
-static_assert(sizeof(CellReconstruction<float>) == 48);
 static_assert(sizeof(DeviceOptions) == 32 && sizeof(Clock) == 24);
 static_assert(sizeof(Interval) == 8 && sizeof(Volume) == 16 && sizeof(DeviceSample) == 8);
 
@@ -201,7 +200,6 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         const auto update = pipeline(device, library, second_order ? @"rk_finish" : @"update_cells");
         const auto initial = pipeline(device, library, @"initial_samples");
         const auto prepare = second_order ? pipeline(device, library, @"rk_prepare") : nil;
-        const auto reconstruct = second_order ? pipeline(device, library, @"rk_reconstruct") : nil;
         const auto predict = second_order ? pipeline(device, library, @"rk_predict") : nil;
         const auto sample = second_order ? pipeline(device, library, @"rk_samples") : nil;
         if (second_order && [predict threadExecutionWidth] != [update threadExecutionWidth]) {
@@ -213,8 +211,7 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         // zero in each SIMD group is a halo and does not advance a cell.
         const NSUInteger reduction_width = std::min(threadgroup_width(reduction), threadgroup_width(update));
         const NSUInteger update_width = second_order
-            ? std::min({reduction_width, threadgroup_width(prepare), threadgroup_width(reconstruct),
-                        threadgroup_width(predict)})
+            ? std::min({reduction_width, threadgroup_width(prepare), threadgroup_width(predict)})
             : reduction_width;
         const NSUInteger update_payload = update_width - update_width / [update threadExecutionWidth];
         const NSUInteger initial_width = threadgroup_width(initial);
@@ -254,8 +251,6 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         if (second_order) {
             buffers[rk_base_slot] = buffer<State<float>>(device, input.cells.size(), @"RK drag half step");
             buffers[rk_stage_slot] = buffer<State<float>>(device, input.cells.size(), @"RK predictor");
-            buffers[reconstruction_slot] = buffer<CellReconstruction<float>>(
-                device, input.cells.size(), @"MUSCL face reconstruction");
             buffers[rk_delta_area_slot] = buffer<float>(device, input.cells.size(), @"RK predictor delta area");
         }
 
@@ -299,7 +294,7 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         }
         const float cfl = positive_float(options.cfl);
         *contents<DeviceOptions>(buffers[options_slot]) = {
-            second_order ? std::min(cfl, 0.20f) : cfl, positive_float(options.max_step), as_index(input.cells.size()),
+            second_order ? std::min(cfl, 0.40f) : cfl, positive_float(options.max_step), as_index(input.cells.size()),
             as_index(input.boundaries.size()), as_index(input.junctions.size()), as_index(input.gauges.size()),
             interval_count, as_index(update_groups)
         };
@@ -313,6 +308,10 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         if (second_order) {
             result.device += " (MUSCL SSPRK2)";
         }
+        const unsigned batch_steps = options.batch_steps != 0
+            ? options.batch_steps
+            : static_cast<unsigned>(std::clamp<std::size_t>(
+                  2'000'000 / std::max<std::size_t>(1, input.cells.size()), 64, 512));
         while (clock->interval < interval_count) {
             @autoreleasepool {
                 id<MTLCommandBuffer> commands = [queue commandBuffer];
@@ -332,7 +331,7 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                         dispatch(encoder, initial, initial_groups, initial_width);
                     }
                 }
-                for (unsigned step = 0; step < options.batch_steps; ++step) {
+                for (unsigned step = 0; step < batch_steps; ++step) {
                     const bool alternate = (previous_steps ^ step) & 1;
                     [encoder setBuffer:buffers[alternate ? state_out_slot : state_in_slot]
                                 offset:0 atIndex:state_in_slot];
@@ -347,7 +346,6 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                     if (second_order) {
                         dispatch(encoder, prepare, update_groups, update_width);
                         [encoder setBuffer:buffers[rk_base_slot] offset:0 atIndex:state_in_slot];
-                        dispatch(encoder, reconstruct, update_groups, update_width);
                         if (endpoint_groups != 0) {
                             const Index phase = 0;
                             [encoder setBytes:&phase length:sizeof(phase) atIndex:rk_phase_slot];
@@ -355,7 +353,6 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                         }
                         dispatch(encoder, predict, update_groups, update_width);
                         [encoder setBuffer:buffers[rk_stage_slot] offset:0 atIndex:state_in_slot];
-                        dispatch(encoder, reconstruct, update_groups, update_width);
                         if (endpoint_groups != 0) {
                             const Index phase = 1;
                             [encoder setBytes:&phase length:sizeof(phase) atIndex:rk_phase_slot];

@@ -111,9 +111,16 @@ inline CellReconstruction<T> reconstruct_cell(Cell<T> cell, State<T> state,
     // Bound the area available for Rusanov transport and the reconstructed wave
     // speed relative to the cell-center CFL estimate. Use a robust low-order
     // state for abrupt sections, wetting fronts and under-resolved end slopes.
-    const T max_du = T(0.5) * detail::sqrt(detail::gravity<T>() * water.h);
+    const T g = detail::gravity<T>();
+    const T max_du = T(0.5) * detail::sqrt(g * water.h);
+    const T al = face_state(fl).area;
+    const T ar = face_state(fr).area;
+    const T center_speed = detail::fabs(water.u) + detail::sqrt(g * water.h);
+    const T left_speed = detail::fabs(fl.velocity) + detail::sqrt(g * fl.depth);
+    const T right_speed = detail::fabs(fr.velocity) + detail::sqrt(g * fr.depth);
+    const T face_speed = detail::larger(left_speed, right_speed);
     if (!safe_face(fl, water, max_du) || !safe_face(fr, water, max_du) ||
-        face_state(fl).area + face_state(fr).area > T(2.25) * state.area) {
+        (al + ar) * face_speed > T(2.15) * state.area * center_speed) {
         return {center, center};
     }
     return {fl, fr};

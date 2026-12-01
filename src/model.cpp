@@ -64,7 +64,7 @@ void validate(const Case& input, const Options& options) {
     sample_times(options);
     if (!std::isfinite(options.cfl) || options.cfl <= 0 || options.cfl > 0.5 ||
         !std::isfinite(options.max_step) || options.max_step <= 0 ||
-        options.batch_steps == 0 || options.batch_steps > 4096 || options.cpu_threads > 1024) {
+        options.batch_steps > 4096 || options.cpu_threads > 1024) {
         throw std::invalid_argument("invalid CFL, maximum step, batch size, or CPU thread count");
     }
 
