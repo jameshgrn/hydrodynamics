@@ -33,10 +33,19 @@ add_library(hydro_runtime STATIC
 )
 target_include_directories(hydro_runtime PUBLIC include)
 target_compile_features(hydro_runtime PUBLIC cxx_std_20)
-set_target_properties(hydro_runtime PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
+set_target_properties(hydro_runtime PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    OBJCXX_STANDARD 20
+    OBJCXX_STANDARD_REQUIRED YES)
 target_compile_options(hydro_runtime PRIVATE -Wall -Wextra -Wpedantic
     $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
 target_link_libraries(hydro_runtime PRIVATE Threads::Threads "-framework Metal" "-framework Foundation")
+
+add_library(hydro_c SHARED src/c_api.cpp)
+target_compile_options(hydro_c PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_definitions(hydro_c PRIVATE HYDRO_DEFAULT_METALLIB="${HYDRO_METALLIB}")
+target_link_libraries(hydro_c PRIVATE hydro_runtime)
+add_dependencies(hydro_c hydro_shaders)
 
 add_executable(hydro src/main.cpp tests/verification.cpp)
 target_compile_options(hydro PRIVATE -Wall -Wextra -Wpedantic)
