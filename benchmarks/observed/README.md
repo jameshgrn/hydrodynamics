@@ -24,11 +24,11 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 
-python3 -m pip install numpy scipy shapely pyproj matplotlib
+uv sync
 
 data=bench-results/observed
 inputs="$data/inputs"
-python3 benchmarks/observed/cairo.py fetch "$inputs"
+uv run python benchmarks/observed/cairo.py fetch "$inputs"
 
 dss="$data/tools/hec-dss"
 mkdir -p "$data/tools"
@@ -42,13 +42,13 @@ cc -O2 -I "$dss/heclib/heclib_c/src/headers" benchmarks/observed/extract_dss.c \
 "$data/tools/extract_dss" "$inputs/MissOhioRiv.dss" "$inputs/gauges.csv"
 
 case_dir="$data/cairo-1985-500m"
-python3 benchmarks/observed/cairo.py prepare "$inputs" "$case_dir" --dx 500
+uv run python benchmarks/observed/cairo.py prepare "$inputs" "$case_dir" --dx 500
 for scheme in first second; do
   build/hydro_observed "$case_dir/case.txt" build/hydro.metallib \
     "$case_dir/${scheme}_hydrographs.csv" "$scheme"
-  python3 benchmarks/observed/cairo.py score "$case_dir" "$case_dir/${scheme}_hydrographs.csv" "$scheme"
+  uv run python benchmarks/observed/cairo.py score "$case_dir" "$case_dir/${scheme}_hydrographs.csv" "$scheme"
 done
-python3 benchmarks/observed/cairo.py score "$case_dir" "$case_dir/second_hydrographs.csv" second --plot
+uv run python benchmarks/observed/cairo.py score "$case_dir" "$case_dir/second_hydrographs.csv" second --plot
 ```
 
 Repeat preparation with `--dx 250` and a separate output directory for the refinement. The manifest records source URLs and hashes, cross-section fit errors, cell lengths, and gauge locations. `network.geojson` contains the clipped routes and model gauge positions. The solver CSV contains hourly model stage and discharge. The paired CSV and metrics use the daily stage observations.

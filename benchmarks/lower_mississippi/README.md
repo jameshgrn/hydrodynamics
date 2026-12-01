@@ -35,7 +35,7 @@ The 250 m case has a maximum sampled Froude number of 0.166 and a volume residua
 Build the Metal solver with the main CMake build. The preprocessing uses NumPy, SciPy, pandas, Shapely, PyProj, Rasterio, and Requests. The animation uses Matplotlib and FFmpeg. The CoNED script reads only the tiles needed for the transects.
 
 ```sh
-swot=/Users/jakegearon/projects/swot-backwater
+swot="${SWOT_DIR:-../swot-backwater}"
 results=bench-results/lower-mississippi
 inputs="$results/inputs"
 mkdir -p "$inputs"
@@ -43,13 +43,13 @@ curl -fLsS 'https://waterservices.usgs.gov/nwis/dv/?format=json&sites=07374000,0
   -o "$inputs/usgs_daily.json"
 curl -fLsS 'https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?begin_date=20250319&end_date=20250526&station=8760721&product=hourly_height&datum=MSL&units=metric&time_zone=gmt&format=json&application=research' \
   -o "$inputs/pilot_hourly.json"
-python3 -B benchmarks/lower_mississippi/survey.py "$swot" "$inputs"
+uv run python -B benchmarks/lower_mississippi/survey.py "$swot" "$inputs"
 
 out="$results/checked-quarter-km"
-python3 -B benchmarks/lower_mississippi/replay.py "$inputs" "$out" --pre-flood-fit --dx 250
+uv run python -B benchmarks/lower_mississippi/replay.py "$inputs" "$out" --pre-flood-fit --dx 250
 build/hydro_observed "$out/case.txt" build/hydro.metallib "$out/hydrographs.csv" second
-python3 -B benchmarks/lower_mississippi/diagnose.py "$inputs" "$out"
-python3 -B benchmarks/lower_mississippi/video.py "$out"
+uv run python -B benchmarks/lower_mississippi/diagnose.py "$inputs" "$out"
+uv run python -B benchmarks/lower_mississippi/video.py "$out"
 ```
 
 `survey.json` records the CoNED tile names, local survey sheets, and gauge chainage. Each case writes its own geometry and setup to `cells.csv` and `case.json`. The diagnostic outputs include `diagnostics.json`, daily `gauge_comparison.csv`, and `pilottown_comparison.csv`. The animation is `lower_mississippi_2025.mp4`.

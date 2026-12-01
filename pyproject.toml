@@ -1,0 +1,33 @@
+[project]
+name = "hydrodynamics-benchmarks"
+version = "0.1.0"
+description = "Benchmark and preprocessing scripts for the 1D Saint-Venant river network solver"
+requires-python = ">=3.11"
+dependencies = [
+    "matplotlib",
+    "numpy",
+    "pandas",
+    "pyproj",
+    "rasterio",
+    "requests",
+    "scipy",
+    "shapely",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "ruff",
+    "ty",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "W", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
