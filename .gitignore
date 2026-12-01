@@ -1,0 +1,7 @@
+/build*/
+/bench-results/
+/.ruff_cache/
+/.venv/
+__pycache__/
+*.pyc
+.DS_Store
