@@ -18,6 +18,16 @@ dependencies = [
     "shapely",
 ]
 
+[project.optional-dependencies]
+tabular = [
+    "duckdb",
+    "geopandas",
+    "pandas",
+    "polars",
+    "pyarrow",
+    "xarray",
+]
+
 [dependency-groups]
 dev = [
     "pytest",

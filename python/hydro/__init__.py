@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -13,6 +13,8 @@ from ._core import (
     BOUNDARY_SAMPLE_DTYPE,
     CELL_DTYPE,
     DISCHARGE_BOUNDARY,
+    DRY_DEPTH,
+    GRAVITY,
     JUNCTION_DTYPE,
     LEFT_END,
     LINKS_DTYPE,
@@ -25,17 +27,24 @@ from ._core import (
     WALL_BOUNDARY,
     Backend,
     Case,
+    GaugeLocation,
+    GaugeStation,
     Result,
     Scheme,
     sample_times,
     solve,
 )
 
+if TYPE_CHECKING:
+    import pyarrow as pa
+
 __all__ = [
     "BOUNDARY_DTYPE",
     "BOUNDARY_SAMPLE_DTYPE",
     "CELL_DTYPE",
     "DISCHARGE_BOUNDARY",
+    "DRY_DEPTH",
+    "GRAVITY",
     "JUNCTION_DTYPE",
     "LEFT_END",
     "LINKS_DTYPE",
@@ -47,6 +56,8 @@ __all__ = [
     "STATE_DTYPE",
     "WALL_BOUNDARY",
     "Case",
+    "GaugeLocation",
+    "GaugeStation",
     "Network",
     "Result",
     "sample_times",
@@ -70,9 +81,15 @@ class _ReachInfo:
 @dataclass(frozen=True, slots=True)
 class _GaugeSpec:
     name: str
+    reach: str
+    distance_m: float
     left_cell: int
     right_cell: int | None
     weight: float
+
+
+def _lerp_scalar(left_val: float, right_val: float, weight: float) -> float:
+    return right_val if weight == 1.0 else left_val + weight * (right_val - left_val)
 
 
 def _lerp_gauge_series(
@@ -355,13 +372,32 @@ class Network:
         centers = info.centers
         pos = int(np.searchsorted(centers, dist, side="left"))
         right = min(pos, len(centers) - 1)
-        left = right - 1 if (right > 0 and dist < centers[-1]) else right
+        if centers[right] == dist:
+            left = right
+        else:
+            left = right - 1 if (right > 0 and dist < centers[-1]) else right
         if left == right:
-            self._gauges.append(_GaugeSpec(name=name, left_cell=info.first + left, right_cell=None, weight=0.0))
+            self._gauges.append(
+                _GaugeSpec(
+                    name=name,
+                    reach=reach,
+                    distance_m=dist,
+                    left_cell=info.first + left,
+                    right_cell=None,
+                    weight=0.0,
+                )
+            )
         else:
             weight = float((dist - centers[left]) / (centers[right] - centers[left]))
             self._gauges.append(
-                _GaugeSpec(name=name, left_cell=info.first + left, right_cell=info.first + right, weight=weight)
+                _GaugeSpec(
+                    name=name,
+                    reach=reach,
+                    distance_m=dist,
+                    left_cell=info.first + left,
+                    right_cell=info.first + right,
+                    weight=weight,
+                )
             )
         self._gauge_names.add(name)
 
@@ -381,14 +417,22 @@ class Network:
                 name = f"{name_prefix}{j}"
                 if name in self._gauge_names:
                     raise ValueError(f"duplicate gauge name {name!r}")
-                self._gauges.append(_GaugeSpec(name=name, left_cell=info.first + j, right_cell=None, weight=0.0))
+                self._gauges.append(
+                    _GaugeSpec(
+                        name=name,
+                        reach=reach,
+                        distance_m=float(info.centers[j]),
+                        left_cell=info.first + j,
+                        right_cell=None,
+                        weight=0.0,
+                    )
+                )
                 self._gauge_names.add(name)
             return
         for i, dist in enumerate(distances_m):
             self.add_gauge(f"{name_prefix}{i}", reach, float(dist))
 
-    def to_case(self) -> Case:
-        """Assemble contiguous structured array tables and compute CFL neighbor lengths."""
+    def _validate_ports_assigned(self) -> None:
         if not self._reaches:
             raise ValueError("network has no reaches")
         if len(self._assigned_ports) != len(self._ports):
@@ -399,6 +443,40 @@ class Network:
                 if info.right_port not in self._assigned_ports:
                     unassigned.append((name, "right"))
             raise ValueError(f"unassigned reach endpoints: {unassigned}")
+
+    @classmethod
+    def from_tables(
+        cls,
+        cells: Any,
+        *,
+        reaches: Any = None,
+        junctions: Any = None,
+        boundaries: Any = None,
+        boundary_series: Any = None,
+        gauges: Any = None,
+    ) -> Network:
+        """Build a `Network` from dicts, DataFrames, GeoDataFrames, Arrow tables, or DuckDB relations."""
+        from ._tabular import network_from_tables
+
+        return network_from_tables(
+            cls,
+            cells,
+            reaches=reaches,
+            junctions=junctions,
+            boundaries=boundaries,
+            boundary_series=boundary_series,
+            gauges=gauges,
+        )
+
+    def to_tables(self) -> dict[str, pa.Table]:
+        """Export this `Network` as PyArrow tables compatible with `Network.from_tables(**tables)`."""
+        from ._tabular import network_to_tables
+
+        return network_to_tables(self)
+
+    def to_case(self) -> Case:
+        """Assemble contiguous structured array tables and compute CFL neighbor lengths."""
+        self._validate_ports_assigned()
 
         cells = np.concatenate(self._cells)
         initial = np.concatenate(self._initial)
@@ -463,13 +541,46 @@ class Network:
             batch_steps=batch_steps,
             metallib=metallib,
         )
-        names = tuple(g.name for g in self._gauges)
+        stations = tuple(
+            GaugeStation(
+                name=g.name,
+                bed_m=(
+                    float(case.cells["bed"][g.left_cell])
+                    if g.right_cell is None
+                    else _lerp_scalar(
+                        float(case.cells["bed"][g.left_cell]),
+                        float(case.cells["bed"][g.right_cell]),
+                        g.weight,
+                    )
+                ),
+                width_m=(
+                    float(case.cells["width"][g.left_cell])
+                    if g.right_cell is None
+                    else _lerp_scalar(
+                        float(case.cells["width"][g.left_cell]),
+                        float(case.cells["width"][g.right_cell]),
+                        g.weight,
+                    )
+                ),
+                side_slope=(
+                    float(case.cells["side_slope"][g.left_cell])
+                    if g.right_cell is None
+                    else _lerp_scalar(
+                        float(case.cells["side_slope"][g.left_cell]),
+                        float(case.cells["side_slope"][g.right_cell]),
+                        g.weight,
+                    )
+                ),
+                location=GaugeLocation(reach=g.reach, distance_m=g.distance_m),
+            )
+            for g in self._gauges
+        )
         if not self._gauges:
-            return replace(raw, gauge_names=names)
+            return replace(raw, stations=stations)
 
         has_interpolation = any(g.right_cell is not None for g in self._gauges)
         if not has_interpolation:
-            return replace(raw, gauge_names=names)
+            return replace(raw, stations=stations)
 
         left_idx = np.empty(len(self._gauges), dtype=np.intp)
         right_idx = np.empty(len(self._gauges), dtype=np.intp)
@@ -488,4 +599,4 @@ class Network:
 
         stage = _lerp_gauge_series(raw.stage, left_idx, right_idx, weights)
         discharge = _lerp_gauge_series(raw.discharge, left_idx, right_idx, weights)
-        return replace(raw, stage=stage, discharge=discharge, gauge_names=names)
+        return replace(raw, stage=stage, discharge=discharge, stations=stations)

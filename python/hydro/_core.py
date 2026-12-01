@@ -7,9 +7,18 @@ from dataclasses import dataclass
 from functools import lru_cache
 import os
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
+
+if TYPE_CHECKING:
+    import pandas as pd
+    import polars as pl
+    import pyarrow as pa
+    import xarray as xr
+
+GRAVITY = 9.80665
+DRY_DEPTH = 1e-5
 
 PORT_BIT = 0x80000000
 LEFT_END = 0
@@ -351,6 +360,25 @@ class Case:
 
 
 @dataclass(frozen=True, slots=True)
+class GaugeLocation:
+    """Spatial position of a gauge along a named reach."""
+
+    reach: str
+    distance_m: float
+
+
+@dataclass(frozen=True, slots=True)
+class GaugeStation:
+    """Hydraulic cross-section metadata for a sampled gauge station."""
+
+    name: str
+    bed_m: float
+    width_m: float
+    side_slope: float
+    location: GaugeLocation | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Result:
     """Simulation output, timing, and mass-conservation summary."""
 
@@ -365,7 +393,79 @@ class Result:
     discharge: np.ndarray
     final_area: np.ndarray
     final_discharge: np.ndarray
-    gauge_names: tuple[str, ...]
+    stations: tuple[GaugeStation, ...]
+
+    @property
+    def gauge_names(self) -> tuple[str, ...]:
+        return tuple(s.name for s in self.stations)
+
+    @property
+    def depth(self) -> np.ndarray:
+        bed_row = np.array([s.bed_m for s in self.stations], dtype=np.float64)
+        return np.maximum(0.0, self.stage - bed_row)
+
+    @property
+    def area(self) -> np.ndarray:
+        h = self.depth
+        width_row = np.array([s.width_m for s in self.stations], dtype=np.float64)
+        side_row = np.array([s.side_slope for s in self.stations], dtype=np.float64)
+        return h * (width_row + side_row * h)
+
+    @property
+    def top_width(self) -> np.ndarray:
+        h = self.depth
+        width_row = np.array([s.width_m for s in self.stations], dtype=np.float64)
+        side_row = np.array([s.side_slope for s in self.stations], dtype=np.float64)
+        return width_row + 2.0 * side_row * h
+
+    @property
+    def velocity(self) -> np.ndarray:
+        h = self.depth
+        a = self.area
+        u = np.divide(self.discharge, a, out=np.zeros_like(self.discharge), where=a > 0.0)
+        return np.where(h > DRY_DEPTH, u, 0.0)
+
+    @property
+    def froude(self) -> np.ndarray:
+        h = self.depth
+        a = self.area
+        tw = self.top_width
+        u = self.velocity
+        c = np.sqrt(GRAVITY * np.divide(a, tw, out=np.zeros_like(a), where=tw > 0.0))
+        return np.divide(np.abs(u), c, out=np.zeros_like(u), where=(h > DRY_DEPTH) & (c > 0.0))
+
+    def to_dict(self) -> dict[str, np.ndarray]:
+        """Return time-major 1D NumPy columns for all sampled gauge observations."""
+        from ._tabular import result_to_dict
+
+        return result_to_dict(self)
+
+    def to_arrow(self) -> pa.Table:
+        """Return a typed PyArrow table with solver run metadata."""
+        from ._tabular import result_to_arrow
+
+        return result_to_arrow(self)
+
+    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
+        return self.to_arrow().__arrow_c_stream__(requested_schema=requested_schema)
+
+    def to_dataframe(self) -> pd.DataFrame:
+        """Return a tidy Pandas DataFrame of sampled gauge observations."""
+        from ._tabular import result_to_dataframe
+
+        return result_to_dataframe(self)
+
+    def to_polars(self) -> pl.DataFrame:
+        """Return a tidy Polars DataFrame of sampled gauge observations."""
+        from ._tabular import result_to_polars
+
+        return result_to_polars(self)
+
+    def to_xarray(self) -> xr.Dataset:
+        """Return an xarray Dataset indexed by `(time, gauge)`."""
+        from ._tabular import result_to_xarray
+
+        return result_to_xarray(self)
 
 
 def solve(
@@ -442,7 +542,16 @@ def solve(
     volume_residual = abs(delta_volume - float(stats.boundary_volume)) / denom
 
     device = stats.device.decode("utf-8", errors="replace").rstrip("\x00")
-    gauge_names = tuple(f"cell_{int(cell_idx)}" for cell_idx in case.gauges)
+    stations = tuple(
+        GaugeStation(
+            name=f"cell_{int(cell_idx)}",
+            bed_m=float(case.cells["bed"][cell_idx]),
+            width_m=float(case.cells["width"][cell_idx]),
+            side_slope=float(case.cells["side_slope"][cell_idx]),
+            location=None,
+        )
+        for cell_idx in case.gauges
+    )
 
     return Result(
         device=device,
@@ -456,5 +565,5 @@ def solve(
         discharge=discharge,
         final_area=final_area,
         final_discharge=final_discharge,
-        gauge_names=gauge_names,
+        stations=stations,
     )
