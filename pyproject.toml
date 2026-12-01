@@ -28,6 +28,10 @@ tabular = [
     "xarray",
 ]
 
+[project.scripts]
+hydro-py = "hydro.cli:main"
+hydro-mcp = "hydro.mcp:serve_stdio"
+
 [dependency-groups]
 dev = [
     "pytest",

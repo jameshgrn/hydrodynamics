@@ -1,0 +1,339 @@
+"""Pre-flight physics and configuration diagnostics for `hydro.Network`."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal
+
+import numpy as np
+
+from ._core import (
+    BOUNDARY_SAMPLE_DTYPE,
+    DRY_DEPTH,
+    GRAVITY,
+    RIGHT_END,
+    STAGE_BOUNDARY,
+    WALL_BOUNDARY,
+)
+
+if TYPE_CHECKING:
+    from . import Network
+
+DiagnosticSeverity = Literal["error", "warning"]
+DiagnosticCode = Literal[
+    "dry_open_port",
+    "supercritical_open_port",
+    "near_critical_open_port",
+    "stage_below_invert",
+    "boundary_series_coverage",
+    "steep_bed_step",
+    "junction_stage_mismatch",
+    "junction_flow_imbalance",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class Diagnostic:
+    """Immutable pre-flight diagnostic finding for a `Network`."""
+
+    severity: DiagnosticSeverity
+    code: DiagnosticCode
+    reach: str
+    message: str
+    hint: str
+    cell_index: int | None = None
+    distance_m: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize diagnostic fields into a plain dictionary."""
+        return {
+            "severity": self.severity,
+            "code": self.code,
+            "reach": self.reach,
+            "message": self.message,
+            "hint": self.hint,
+            "cell_index": self.cell_index,
+            "distance_m": self.distance_m,
+        }
+
+
+def _inspect_open_port(
+    diagnostics: list[Diagnostic],
+    *,
+    port_id: int,
+    role: str,
+    cell_idx: int,
+    reach_name: str,
+    end_name: str,
+    distance_m: float,
+    depth_m: float,
+    bed_m: float,
+    froude: float,
+) -> None:
+    if depth_m <= DRY_DEPTH:
+        diagnostics.append(
+            Diagnostic(
+                severity="error",
+                code="dry_open_port",
+                reach=reach_name,
+                cell_index=cell_idx,
+                distance_m=distance_m,
+                message=(
+                    f"{role} at reach {reach_name!r} ({end_name} end, port {port_id}, "
+                    f"cell {cell_idx}) has dry initial state (depth={depth_m:.6g} m <= "
+                    f"{DRY_DEPTH:.0e} m, bed={bed_m:.3f} m)"
+                ),
+                hint=(
+                    "Increase initial stage or area at this open port above bed + 1e-5 m, "
+                    "or replace the open boundary with a reflecting wall."
+                ),
+            )
+        )
+        return
+    if froude >= 1.0:
+        diagnostics.append(
+            Diagnostic(
+                severity="error",
+                code="supercritical_open_port",
+                reach=reach_name,
+                cell_index=cell_idx,
+                distance_m=distance_m,
+                message=(
+                    f"{role} at reach {reach_name!r} ({end_name} end, port {port_id}, "
+                    f"cell {cell_idx}) has supercritical initial flow "
+                    f"(Fr={froude:.3f} >= 1.0, depth={depth_m:.3f} m)"
+                ),
+                hint=(
+                    "Subcritical open-port closures require Fr < 1.0; reduce initial "
+                    "discharge, widen or deepen the channel, or raise tailwater stage."
+                ),
+            )
+        )
+    elif froude >= 0.85:
+        diagnostics.append(
+            Diagnostic(
+                severity="warning",
+                code="near_critical_open_port",
+                reach=reach_name,
+                cell_index=cell_idx,
+                distance_m=distance_m,
+                message=(
+                    f"{role} at reach {reach_name!r} ({end_name} end, port {port_id}, "
+                    f"cell {cell_idx}) has near-critical initial flow "
+                    f"(0.85 <= Fr={froude:.3f} < 1.0, depth={depth_m:.3f} m)"
+                ),
+                hint=(
+                    "Flows near Fr = 1.0 can become supercritical during transients and "
+                    "abort the solver; verify boundary stage and discharge forcing."
+                ),
+            )
+        )
+
+
+def inspect_network(network: Network, *, duration: float | None = None) -> tuple[Diagnostic, ...]:
+    """Run physics and configuration pre-flight checks on an assembled `Network`."""
+    duration_f: float | None = None
+    if duration is not None:
+        duration_f = float(duration)
+        if not np.isfinite(duration_f) or duration_f <= 0.0:
+            raise ValueError(f"duration must be finite and positive, got {duration!r}")
+
+    network._validate_ports_assigned()
+
+    cells = np.concatenate(network._cells)
+    initial = np.concatenate(network._initial)
+    bed = cells["bed"]
+    width = cells["width"]
+    side_slope = cells["side_slope"]
+    dx = cells["dx"]
+    area = initial["area"]
+    discharge = initial["discharge"]
+
+    depth = 2.0 * area / (width + np.sqrt(width * width + 4.0 * side_slope * area))
+    stage = bed + depth
+    wet = depth > DRY_DEPTH
+    top_width = width + 2.0 * side_slope * depth
+    celerity = np.sqrt(GRAVITY * np.divide(area, top_width, out=np.zeros_like(area), where=top_width > 0.0))
+    velocity = np.divide(discharge, area, out=np.zeros_like(area), where=wet & (area > 0.0))
+    froude = np.divide(np.abs(velocity), celerity, out=np.zeros_like(area), where=wet & (celerity > 0.0))
+
+    port_meta: dict[int, tuple[str, str, float]] = {}
+    for reach_name, info in network._reaches.items():
+        port_meta[info.left_port] = (reach_name, "left", 0.0)
+        port_meta[info.right_port] = (reach_name, "right", float(info.length))
+
+    all_samples = (
+        np.concatenate(network._boundary_samples)
+        if network._boundary_samples
+        else np.empty(0, dtype=BOUNDARY_SAMPLE_DTYPE)
+    )
+
+    diagnostics: list[Diagnostic] = []
+
+    for b_idx, (port_id, kind, base, amplitude, _start, _b_dur, first_sample, sample_count) in enumerate(
+        network._boundaries
+    ):
+        if kind == WALL_BOUNDARY:
+            continue
+        cell_idx = int(network._ports[port_id][0])
+        reach_name, end_name, dist_m = port_meta[port_id]
+        kind_name = "stage" if kind == STAGE_BOUNDARY else "discharge"
+        _inspect_open_port(
+            diagnostics,
+            port_id=port_id,
+            role=f"Boundary {b_idx} ({kind_name})",
+            cell_idx=cell_idx,
+            reach_name=reach_name,
+            end_name=end_name,
+            distance_m=dist_m,
+            depth_m=float(depth[cell_idx]),
+            bed_m=float(bed[cell_idx]),
+            froude=float(froude[cell_idx]),
+        )
+
+        if kind == STAGE_BOUNDARY:
+            if sample_count > 0:
+                span = all_samples[first_sample : first_sample + sample_count]
+                min_stage = float(np.min(span["value"]))
+            else:
+                min_stage = min(base, base + amplitude) if amplitude < 0.0 else base
+            cell_bed = float(bed[cell_idx])
+            if min_stage <= cell_bed + DRY_DEPTH:
+                diagnostics.append(
+                    Diagnostic(
+                        severity="error",
+                        code="stage_below_invert",
+                        reach=reach_name,
+                        cell_index=cell_idx,
+                        distance_m=dist_m,
+                        message=(
+                            f"Stage boundary {b_idx} at reach {reach_name!r} ({end_name} end, "
+                            f"cell {cell_idx}) prescribes minimum stage {min_stage:.3f} m <= "
+                            f"bed + 1e-5 m ({cell_bed + DRY_DEPTH:.3f} m)"
+                        ),
+                        hint=(
+                            "Raise the prescribed stage hydrograph above bed + 1e-5 m "
+                            "or lower the endpoint bed elevation."
+                        ),
+                    )
+                )
+
+        if duration_f is not None and sample_count > 0:
+            span = all_samples[first_sample : first_sample + sample_count]
+            t_start = float(span["time"][0])
+            t_end = float(span["time"][-1])
+            if t_start > 0.0 or t_end < duration_f:
+                diagnostics.append(
+                    Diagnostic(
+                        severity="error",
+                        code="boundary_series_coverage",
+                        reach=reach_name,
+                        cell_index=cell_idx,
+                        distance_m=dist_m,
+                        message=(
+                            f"Boundary {b_idx} series at reach {reach_name!r} ({end_name} end) "
+                            f"covers [{t_start:g}, {t_end:g}] s, which does not span "
+                            f"[0, {duration_f:g}] s"
+                        ),
+                        hint=(f"Extend the boundary time series so times[0] <= 0.0 and times[-1] >= {duration_f:g}."),
+                    )
+                )
+
+    for reach_name, info in network._reaches.items():
+        if info.count < 2:
+            continue
+        sl = slice(info.first, info.first + info.count)
+        r_bed = bed[sl]
+        r_depth = depth[sl]
+        r_dx = dx[sl]
+        steps = np.abs(np.diff(r_bed))
+        limits = np.maximum(1.0, 0.5 * np.maximum(r_depth[:-1], r_depth[1:]))
+        edges = np.cumsum(r_dx)
+        for local_i in np.flatnonzero(steps > limits):
+            idx = int(local_i)
+            cell_idx = info.first + idx
+            diagnostics.append(
+                Diagnostic(
+                    severity="warning",
+                    code="steep_bed_step",
+                    reach=reach_name,
+                    cell_index=cell_idx,
+                    distance_m=float(edges[idx]),
+                    message=(
+                        f"Steep bed step of {float(steps[idx]):.3f} m between cells "
+                        f"{cell_idx} and {cell_idx + 1} in reach {reach_name!r} "
+                        f"(threshold {float(limits[idx]):.3f} m)"
+                    ),
+                    hint=(
+                        "Smooth abrupt bed discontinuities or refine dx across the drop "
+                        "to avoid spurious wave reflections or drying."
+                    ),
+                )
+            )
+
+    for j_idx, ports in enumerate(network._junctions):
+        j_cells: list[int] = []
+        j_ends: list[int] = []
+        j_reaches: list[str] = []
+        for port_id in ports:
+            cell_idx, end_id = network._ports[port_id]
+            reach_name, end_name, dist_m = port_meta[port_id]
+            j_cells.append(int(cell_idx))
+            j_ends.append(int(end_id))
+            j_reaches.append(reach_name)
+            _inspect_open_port(
+                diagnostics,
+                port_id=port_id,
+                role=f"Junction {j_idx} port",
+                cell_idx=int(cell_idx),
+                reach_name=reach_name,
+                end_name=end_name,
+                distance_m=dist_m,
+                depth_m=float(depth[cell_idx]),
+                bed_m=float(bed[cell_idx]),
+                froude=float(froude[cell_idx]),
+            )
+
+        if all(bool(wet[c]) for c in j_cells):
+            stages = [float(stage[c]) for c in j_cells]
+            spread = max(stages) - min(stages)
+            if spread > 0.10:
+                diagnostics.append(
+                    Diagnostic(
+                        severity="warning",
+                        code="junction_stage_mismatch",
+                        reach=j_reaches[0],
+                        message=(
+                            f"Junction {j_idx} ({j_reaches[0]}, {j_reaches[1]}, {j_reaches[2]}) "
+                            f"has initial water-surface spread of {spread:.3f} m > 0.10 m"
+                        ),
+                        hint=(
+                            "Initialize connected junction port cells to consistent water-surface "
+                            "elevations to avoid an initial shock wave."
+                        ),
+                    )
+                )
+
+        qs = [float(discharge[c]) for c in j_cells]
+        outs = [(1.0 if e == RIGHT_END else -1.0) * q for e, q in zip(j_ends, qs)]
+        imbalance = abs(sum(outs))
+        scale = max(abs(qs[0]), abs(qs[1]), abs(qs[2]), 1.0)
+        if imbalance > 0.25 * scale:
+            diagnostics.append(
+                Diagnostic(
+                    severity="warning",
+                    code="junction_flow_imbalance",
+                    reach=j_reaches[0],
+                    message=(
+                        f"Junction {j_idx} ({j_reaches[0]}, {j_reaches[1]}, {j_reaches[2]}) "
+                        f"has initial outward flow imbalance of {imbalance:.3f} m^3/s "
+                        f"(> 25% of {scale:.3f} m^3/s)"
+                    ),
+                    hint=(
+                        "Balance initial discharges across the three junction branches "
+                        "(sum of outward flows near zero)."
+                    ),
+                )
+            )
+
+    return tuple(diagnostics)

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
+from ._bundle import load_network, save_network, schema_spec
 from ._core import (
     BOUNDARY_DTYPE,
     BOUNDARY_SAMPLE_DTYPE,
@@ -34,6 +35,9 @@ from ._core import (
     sample_times,
     solve,
 )
+from ._diagnostics import Diagnostic, inspect_network
+from ._ensemble import EnsembleResult, solve_ensemble, sweep_ensemble
+from ._hydraulics import FittedSection, fit_transect, transect_properties, warm_start_network
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -56,12 +60,24 @@ __all__ = [
     "STATE_DTYPE",
     "WALL_BOUNDARY",
     "Case",
+    "Diagnostic",
+    "EnsembleResult",
+    "FittedSection",
     "GaugeLocation",
     "GaugeStation",
     "Network",
     "Result",
+    "fit_transect",
+    "inspect_network",
+    "load_network",
     "sample_times",
+    "save_network",
+    "schema_spec",
     "solve",
+    "solve_ensemble",
+    "sweep_ensemble",
+    "transect_properties",
+    "warm_start_network",
 ]
 
 ReachEnd = Literal["left", "right"]
@@ -473,6 +489,23 @@ class Network:
         from ._tabular import network_to_tables
 
         return network_to_tables(self)
+
+    def inspect(self, *, duration: float | None = None) -> tuple[Diagnostic, ...]:
+        """Run pre-flight hydraulic and topology checks on this `Network`."""
+        return inspect_network(self, duration=duration)
+
+    def warm_start(self, *, t0: float = 0.0) -> None:
+        """Compute steady 1D gradually varied flow initial conditions in place."""
+        warm_start_network(self, t0=t0)
+
+    def save(self, directory: str | Path) -> Path:
+        """Save this `Network` as a self-contained Parquet + JSON bundle directory."""
+        return save_network(self, directory)
+
+    @classmethod
+    def load(cls, directory: str | Path) -> Network:
+        """Load a `Network` from a saved Parquet + JSON bundle directory."""
+        return load_network(directory)
 
     def to_case(self) -> Case:
         """Assemble contiguous structured array tables and compute CFL neighbor lengths."""

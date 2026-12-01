@@ -277,3 +277,48 @@ def test_metal_cpu_fp64_parity() -> None:
     assert metal_res.volume_residual < 1e-5
     assert float(np.max(np.abs(metal_res.stage - cpu_res.stage))) < 0.02
     assert float(np.max(np.abs(metal_res.final_area - cpu_res.final_area))) < 0.5
+
+    bad = hydro.Network()
+    bad.add_reach("r", dx=50.0, bed=0.0, width=1.0, initial_area=1.0, initial_discharge=5.0, cells=4)
+    bad.add_pulse_boundary("r", "left", "stage", base=1.0)
+    bad.add_wall("r", "right")
+    with pytest.raises(RuntimeError, match=r"boundary 0.*supercritical.*Fr="):
+        bad.solve(duration=60.0, sample_interval=30.0, backend="metal", scheme="second")
+
+
+def test_agentic_end_to_end_workflow(tmp_path) -> None:
+    stations = np.array([0.0, 4.0, 24.0, 28.0])
+    elevations = np.array([5.0, 1.0, 1.0, 5.0])
+    sec = hydro.fit_transect(stations, elevations, stage_range=(2.0, 4.5), manning=0.028)
+
+    bed = np.linspace(2.0, 0.5, 20)
+    net = hydro.Network()
+    net.add_reach(
+        "main",
+        dx=100.0,
+        bed=bed,
+        width=sec.width_m,
+        side_slope=sec.side_slope,
+        manning=sec.manning,
+        initial_stage=bed + 0.2,
+    )
+    net.add_series_boundary("main", "left", "discharge", times=[0.0, 600.0], values=[25.0, 35.0])
+    net.add_pulse_boundary("main", "right", "stage", base=2.8)
+    net.add_gauge("mid", "main", 1000.0)
+
+    net.warm_start()
+    diags = net.inspect(duration=600.0)
+    assert not [d for d in diags if d.severity == "error"]
+
+    bundle = net.save(tmp_path / "case_bundle")
+    loaded = hydro.Network.load(bundle)
+    ens = hydro.sweep_ensemble(
+        loaded,
+        {"run_id": ["low_n", "high_n"], "manning_scale": [0.85, 1.15]},
+        duration=600.0,
+        sample_interval=120.0,
+        backend="cpu",
+        scheme="second",
+    )
+    assert ens.stage.shape == (2, 6, 1)
+    assert float(ens.stage[1, -1, 0]) > float(ens.stage[0, -1, 0])
