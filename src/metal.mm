@@ -17,6 +17,7 @@ enum BufferSlot : Index {
     state_in_slot, state_out_slot, flux_slot, options_slot, clock_slot,
     partial_slot, interval_slot, volume_slot, gauge_slot, sample_slot, error_slot,
     rk_base_slot, rk_stage_slot, reconstruction_slot, boundary_sample_slot,
+    area_err_in_slot, area_err_out_slot, rk_delta_area_slot,
     buffer_count, rk_phase_slot = buffer_count
 };
 
@@ -172,9 +173,9 @@ void check_errors(Index errors) {
 } // namespace
 
 Result solve_metal(const Case& input, const Options& options, const std::filesystem::path& metallib,
-                   MetalScheme scheme) {
+                   Scheme scheme) {
     @autoreleasepool {
-        const bool second_order = scheme == MetalScheme::second_order;
+        const bool second_order = scheme == Scheme::second_order;
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) {
             throw std::runtime_error("no Metal device available");
@@ -203,6 +204,9 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         const auto reconstruct = second_order ? pipeline(device, library, @"rk_reconstruct") : nil;
         const auto predict = second_order ? pipeline(device, library, @"rk_predict") : nil;
         const auto sample = second_order ? pipeline(device, library, @"rk_samples") : nil;
+        if (second_order && [predict threadExecutionWidth] != [update threadExecutionWidth]) {
+            throw std::runtime_error("mismatched Metal SIMD width");
+        }
         const NSUInteger choose_width = threadgroup_width(choose);
         const NSUInteger endpoint_width = threadgroup_width(endpoints);
         // Both reductions write one maximum per group. During the update, lane
@@ -212,8 +216,7 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
             ? std::min({reduction_width, threadgroup_width(prepare), threadgroup_width(reconstruct),
                         threadgroup_width(predict)})
             : reduction_width;
-        const NSUInteger update_payload = second_order ? update_width :
-            update_width - update_width / [update threadExecutionWidth];
+        const NSUInteger update_payload = update_width - update_width / [update threadExecutionWidth];
         const NSUInteger initial_width = threadgroup_width(initial);
         const NSUInteger sample_width = second_order ? threadgroup_width(sample) : initial_width;
         const NSUInteger endpoint_groups = groups_for(input.boundaries.size() + input.junctions.size(), endpoint_width);
@@ -246,21 +249,29 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         buffers[gauge_slot] = upload(device, input.gauges, @"Gauge locations");
         buffers[sample_slot] = buffer<DeviceSample>(device, sample_count, @"Hydrograph samples");
         buffers[error_slot] = buffer<Index>(device, 1, @"Solver errors");
+        buffers[area_err_in_slot] = buffer<float>(device, input.cells.size(), @"Area error A");
+        buffers[area_err_out_slot] = buffer<float>(device, input.cells.size(), @"Area error B");
         if (second_order) {
             buffers[rk_base_slot] = buffer<State<float>>(device, input.cells.size(), @"RK drag half step");
             buffers[rk_stage_slot] = buffer<State<float>>(device, input.cells.size(), @"RK predictor");
             buffers[reconstruction_slot] = buffer<CellReconstruction<float>>(
                 device, input.cells.size(), @"MUSCL face reconstruction");
+            buffers[rk_delta_area_slot] = buffer<float>(device, input.cells.size(), @"RK predictor delta area");
         }
 
         auto* cells = contents<Cell<float>>(buffers[cell_slot]);
         auto* states = contents<State<float>>(buffers[state_in_slot]);
+        auto* area_errs_in = contents<float>(buffers[area_err_in_slot]);
+        auto* area_errs_out = contents<float>(buffers[area_err_out_slot]);
         for (std::size_t i = 0; i < input.cells.size(); ++i) {
             const auto cell = input.cells[i];
             const auto state = input.initial[i];
             cells[i] = {as_float(cell.bed), positive_float(cell.width), as_float(cell.side_slope),
                         positive_float(cell.dx), as_float(cell.manning), positive_float(cell.cfl_dx)};
-            states[i] = {as_float(state.area), as_float(state.discharge)};
+            const float a0 = as_float(state.area);
+            states[i] = {a0, as_float(state.discharge)};
+            area_errs_in[i] = static_cast<float>(static_cast<double>(a0) - state.area);
+            area_errs_out[i] = 0.0f;
         }
         auto* boundaries = contents<Boundary<float>>(buffers[boundary_slot]);
         auto* boundary_samples = contents<BoundarySample<float>>(buffers[boundary_sample_slot]);
@@ -327,6 +338,10 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                                 offset:0 atIndex:state_in_slot];
                     [encoder setBuffer:buffers[alternate ? state_in_slot : state_out_slot]
                                 offset:0 atIndex:state_out_slot];
+                    [encoder setBuffer:buffers[alternate ? area_err_out_slot : area_err_in_slot]
+                                offset:0 atIndex:area_err_in_slot];
+                    [encoder setBuffer:buffers[alternate ? area_err_in_slot : area_err_out_slot]
+                                offset:0 atIndex:area_err_out_slot];
                     // The previous update supplied the CFL partials for this step.
                     dispatch(encoder, choose, 1, choose_width);
                     if (second_order) {
@@ -389,9 +404,14 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
             result.samples.push_back({sample.stage, sample.discharge});
         }
         const auto* final = contents<State<float>>(buffers[(result.steps & 1) ? state_out_slot : state_in_slot]);
+        const auto* final_err = contents<float>(buffers[(result.steps & 1) ? area_err_out_slot : area_err_in_slot]);
         result.final.reserve(input.cells.size());
         for (std::size_t i = 0; i < input.cells.size(); ++i) {
-            result.final.push_back({final[i].area, final[i].discharge});
+            if (!std::isfinite(final_err[i])) {
+                throw std::runtime_error("Metal solver generated a nonfinite area compensation");
+            }
+            const double area = std::max(0.0, static_cast<double>(final[i].area) - final_err[i]);
+            result.final.push_back({area, final[i].discharge});
         }
         return result;
     }

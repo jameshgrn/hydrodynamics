@@ -1,9 +1,47 @@
 #include "hydro/model.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
 namespace hydro {
+
+void set_cfl_lengths(Case& input) {
+    const std::size_t count = input.cells.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        auto& cell = input.cells[i];
+        cell.cfl_dx = cell.dx;
+        if (i >= input.links.size()) {
+            continue;
+        }
+        const auto [left, right] = input.links[i];
+        if (!(left & port_bit) && left < count) {
+            cell.cfl_dx = std::min(cell.cfl_dx, input.cells[left].dx);
+        }
+        if (!(right & port_bit) && right < count) {
+            cell.cfl_dx = std::min(cell.cfl_dx, input.cells[right].dx);
+        }
+    }
+    for (const auto& junction : input.junctions) {
+        bool valid = true;
+        for (Index port_id : junction.ports) {
+            if (port_id >= input.ports.size() || input.ports[port_id].cell >= count) {
+                valid = false;
+                break;
+            }
+        }
+        if (!valid) {
+            continue;
+        }
+        double min_dx = input.cells[input.ports[junction.ports[0]].cell].dx;
+        min_dx = std::min(min_dx, input.cells[input.ports[junction.ports[1]].cell].dx);
+        min_dx = std::min(min_dx, input.cells[input.ports[junction.ports[2]].cell].dx);
+        for (Index port_id : junction.ports) {
+            auto& cell = input.cells[input.ports[port_id].cell];
+            cell.cfl_dx = std::min(cell.cfl_dx, min_dx);
+        }
+    }
+}
 
 std::vector<double> sample_times(const Options& options) {
     const double duration = options.duration;
@@ -86,6 +124,14 @@ void validate(const Case& input, const Options& options) {
         }
         if (right_ends == 0 || right_ends == 3) {
             throw std::invalid_argument("a three-way junction needs both left and right reach ends");
+        }
+        for (Index port_a : junction.ports) {
+            const double cfl_dx = input.cells[input.ports[port_a].cell].cfl_dx;
+            for (Index port_b : junction.ports) {
+                if (cfl_dx > input.cells[input.ports[port_b].cell].dx) {
+                    throw std::invalid_argument("invalid junction CFL length");
+                }
+            }
         }
     }
     for (const auto& boundary : input.boundaries) {

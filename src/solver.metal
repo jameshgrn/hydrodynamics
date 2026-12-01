@@ -9,7 +9,8 @@ enum BufferSlot : uint {
     cell_slot, link_slot, port_slot, boundary_slot, junction_slot,
     state_in_slot, state_out_slot, flux_slot, options_slot, clock_slot,
     partial_slot, interval_slot, volume_slot, gauge_slot, sample_slot, error_slot,
-    rk_base_slot, rk_stage_slot, reconstruction_slot, boundary_sample_slot, rk_phase_slot
+    rk_base_slot, rk_stage_slot, reconstruction_slot, boundary_sample_slot,
+    area_err_in_slot, area_err_out_slot, rk_delta_area_slot, rk_phase_slot
 };
 
 struct DeviceOptions {
@@ -225,15 +226,35 @@ inline InterfaceFlux<float> right_face(uint right, Cell<float> cell, hydro::deta
     return hydro::detail::reconstructed_flux(cell, water, section, neighbor);
 }
 
+template<bool KeepDepth>
+inline hydro::detail::UpdatedCell<float> advance_compensated(
+    Cell<float> cell, State<float> state, thread float& area_err,
+    PortFlux<float> left, PortFlux<float> right, float dt) {
+    const float ratio = dt / cell.dx;
+    float a = state.area;
+    accumulate(ratio * (left.mass - right.mass), a, area_err);
+    float q = state.discharge + ratio * (left.momentum - right.momentum);
+    if (a >= 0.0f && a <= area(cell, hydro::detail::dry_depth<float>())) {
+        return {{a, 0.0f}, KeepDepth ? depth(cell, a) : 0.0f};
+    }
+    const bool has_drag = cell.manning != 0.0f && q != 0.0f && a > 0.0f;
+    const float h = KeepDepth || has_drag ? depth(cell, a) : 0.0f;
+    if (has_drag) {
+        q = hydro::detail::manning_discharge(cell, a, q, h, dt);
+    }
+    return {{a, q}, h};
+}
+
 inline State<float> step_cell(uint index, Cell<float> cell, float dt, device const Cell<float>* cells,
                               device const Links* links, device const State<float>* input,
-                              device const PortFlux<float>* fluxes) {
+                              device const float* area_err_in, device const PortFlux<float>* fluxes) {
     const auto state = input[index];
     const auto water = hydro::detail::water(cell, state);
     const auto link = links[index];
     const auto left = left_face(link.left, cell, water, cells, input, fluxes);
     const auto right = right_face(link.right, cell, water, cells, input, fluxes);
-    return advance(cell, state, left, {right.mass, right.left_momentum}, dt);
+    float err = area_err_in[index];
+    return advance_compensated<false>(cell, state, err, left, {right.mass, right.left_momentum}, dt).state;
 }
 
 inline float2 hydrograph_sample(Cell<float> cell, State<float> state) {
@@ -244,6 +265,8 @@ kernel void update_cells(device const Cell<float>* cells [[buffer(cell_slot)]],
                          device const Links* links [[buffer(link_slot)]],
                          device const State<float>* input [[buffer(state_in_slot)]],
                          device State<float>* output [[buffer(state_out_slot)]],
+                         device const float* area_err_in [[buffer(area_err_in_slot)]],
+                         device float* area_err_out [[buffer(area_err_out_slot)]],
                          device const PortFlux<float>* fluxes [[buffer(flux_slot)]],
                          constant DeviceOptions& options [[buffer(options_slot)]],
                          device const Clock& clock [[buffer(clock_slot)]],
@@ -287,18 +310,22 @@ kernel void update_cells(device const Cell<float>* cells [[buffer(cell_slot)]],
         const auto left = cell_index > 0 && link.left == cell_index - 1
                               ? PortFlux<float>{preceding.x, preceding.y}
                               : left_face(link.left, cell, water, cells, input, fluxes);
-        const auto update = hydro::detail::advance_cell<true>(cell, state, left,
-                                                             {right.mass, right.left_momentum}, dt);
+        float err = area_err_in[cell_index];
+        const auto update = advance_compensated<true>(cell, state, err, left,
+                                                      {right.mass, right.left_momentum}, dt);
         const auto next = update.state;
         rate = checked_rate(next, hydro::detail::rate(cell, hydro::detail::water(update.h, next)), errors);
         output[cell_index] = next;
+        area_err_out[cell_index] = err;
         if (clock.write_sample) {
             // Recompute the sparse gauge updates from the old state without reading
             // another thread's new state. Each output gauge has exactly one writer.
             for (ulong j = cell_index; j < options.gauges; j += options.cells) {
                 const uint gauge = gauges[j];
                 const auto section = cells[gauge];
-                const auto gauge_state = gauge == cell_index ? next : step_cell(gauge, section, dt, cells, links, input, fluxes);
+                const auto gauge_state = gauge == cell_index
+                                             ? next
+                                             : step_cell(gauge, section, dt, cells, links, input, area_err_in, fluxes);
                 samples[clock.interval * options.gauges + j] = hydrograph_sample(section, gauge_state);
             }
         }

@@ -104,11 +104,6 @@ ObservedCase load_case(const Path& file) {
             reach.centers.push_back(reach.length + 0.5 * dx);
             reach.length += dx;
         }
-        for (Index j = 0; j < count; ++j) {
-            auto& cell = input.cells[first + j];
-            if (j != 0) cell.cfl_dx = std::min(cell.cfl_dx, input.cells[first + j - 1].dx);
-            if (j + 1 != count) cell.cfl_dx = std::min(cell.cfl_dx, input.cells[first + j + 1].dx);
-        }
         reaches.emplace(name, std::move(reach));
     }
 
@@ -131,6 +126,7 @@ ObservedCase load_case(const Path& file) {
     for (Index i = 0; i < junction_count; ++i) {
         input.junctions.push_back({{read_port(), read_port(), read_port()}});
     }
+    set_cfl_lengths(input);
     read.expect("boundaries");
     const auto boundary_count = read.read<Index>("boundary count");
     if (boundary_count > input.ports.size()) throw std::runtime_error("invalid boundary count");
@@ -176,10 +172,20 @@ ObservedCase load_case(const Path& file) {
     return model;
 }
 
-void simulate(const ObservedCase& model, const Path& shader, const Path& output, MetalScheme scheme) {
+enum class Backend { metal, cpu, cpu_fp32 };
+
+void simulate(const ObservedCase& model, const Path& shader, const Path& output,
+              Scheme scheme, Backend backend) {
     const auto times = sample_times(model.options);
     const auto start = std::chrono::steady_clock::now();
-    const auto result = solve_metal(model.input, model.options, shader, scheme);
+    Result result;
+    if (backend == Backend::metal) {
+        result = solve_metal(model.input, model.options, shader, scheme);
+    } else if (backend == Backend::cpu_fp32) {
+        result = solve_cpu_fp32(model.input, model.options, scheme);
+    } else {
+        result = solve_cpu(model.input, model.options, scheme);
+    }
     const auto count = model.gauges.size();
     if (result.samples.size() != 2 * count * times.size() ||
         result.final.size() != model.input.cells.size()) {
@@ -215,15 +221,36 @@ void simulate(const ObservedCase& model, const Path& shader, const Path& output,
 } // namespace
 
 int main(int argc, char** argv) {
-    const std::string_view order = argc == 5 ? argv[4] : "first";
-    if ((argc != 4 && argc != 5) || (order != "first" && order != "second")) {
-        std::cerr << "usage: hydro_observed CASE METALLIB HYDROGRAPHS [first|second]\n";
+    Backend backend = Backend::metal;
+    std::vector<std::string_view> positional;
+    auto print_usage = []() {
+        std::cerr << "usage: hydro_observed CASE METALLIB HYDROGRAPHS [first|second] [--backend metal|cpu|cpu-fp32]\n";
         return 2;
+    };
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--backend") {
+            if (i + 1 == argc) return print_usage();
+            const std::string_view value = argv[++i];
+            if (value == "metal") backend = Backend::metal;
+            else if (value == "cpu") backend = Backend::cpu;
+            else if (value == "cpu-fp32") backend = Backend::cpu_fp32;
+            else return print_usage();
+        } else {
+            positional.push_back(arg);
+        }
+    }
+    if (positional.size() != 3 && positional.size() != 4) {
+        return print_usage();
+    }
+    const std::string_view order = positional.size() == 4 ? positional[3] : "first";
+    if (order != "first" && order != "second") {
+        return print_usage();
     }
     try {
-        const auto model = load_case(argv[1]);
-        const auto scheme = order == "second" ? MetalScheme::second_order : MetalScheme::first_order;
-        simulate(model, argv[2], argv[3], scheme);
+        const auto model = load_case(positional[0]);
+        const auto scheme = order == "second" ? Scheme::second_order : Scheme::first_order;
+        simulate(model, positional[1], positional[2], scheme, backend);
     } catch (const std::exception& error) {
         std::cerr << "hydro_observed: " << error.what() << '\n';
         return 1;

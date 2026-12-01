@@ -1,4 +1,5 @@
 #include "hydro/model.hpp"
+#include "hydro/muscl.hpp"
 #include "hydro/physics.hpp"
 
 #include <dispatch/dispatch.h>
@@ -8,6 +9,7 @@
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
+#include <utility>
 
 namespace hydro {
 namespace {
@@ -36,11 +38,14 @@ void sample(const Case& input, const std::vector<Cell<T>>& cells,
 }
 
 template<class T>
-Result solve(const Case& input, const Options& options, const std::vector<Cell<T>>& cells,
-             std::vector<State<T>> current, const std::vector<Boundary<T>>& boundaries,
+Result solve(const Case& input, const Options& options, Scheme scheme,
+             const std::vector<Cell<T>>& cells, std::vector<State<T>> current,
+             const std::vector<Boundary<T>>& boundaries,
              const std::vector<BoundarySample<T>>& boundary_samples) {
     const auto times = sample_times(options);
     const auto count = cells.size();
+    const bool second_order = scheme == Scheme::second_order;
+    const double effective_cfl = second_order ? std::min(options.cfl, 0.20) : options.cfl;
     const auto requested = options.cpu_threads == 0 ? std::thread::hardware_concurrency() :
                                                       options.cpu_threads;
     // Small networks run inline to keep dispatch overhead out of the time loop.
@@ -49,108 +54,322 @@ Result solve(const Case& input, const Options& options, const std::vector<Cell<T
     std::vector<State<T>> next(count);
     std::vector<InterfaceFlux<T>> faces(count); // Each cell owns its right face.
     std::vector<PortFlux<T>> ports(input.ports.size());
+    std::vector<State<T>> base;
+    std::vector<State<T>> stage;
+    std::vector<CellReconstruction<T>> reconstructions;
+    if (second_order) {
+        base.resize(count);
+        stage.resize(count);
+        reconstructions.resize(count);
+    }
     std::vector<T> max_rates(tiles);
     std::vector<std::size_t> invalid_cells(tiles, count);
+    std::vector<unsigned char> invalid_ports(tiles, 0);
+    std::vector<unsigned char> invalid_rk_cells(second_order ? tiles : 0, 0);
 
     Result output;
     output.device = (std::is_same_v<T, double> ? "CPU FP64 (" : "CPU FP32 (") +
                     std::to_string(tiles) + " tiles)";
+    if (second_order) {
+        output.device += " (MUSCL SSPRK2)";
+    }
     output.samples.reserve(times.size() * input.gauges.size());
     sample(input, cells, current, output);
+
+    const auto is_finite_flux = [](PortFlux<T> flux) {
+        return std::isfinite(flux.mass) && std::isfinite(flux.momentum);
+    };
+
+    const auto cell_fluxes = [&](std::size_t i) -> std::pair<PortFlux<T>, PortFlux<T>> {
+        const auto links = input.links[i];
+        const auto left = is_port(links.left) ? ports[links.left & ~port_bit] :
+            PortFlux<T>{faces[links.left].mass, faces[links.left].right_momentum};
+        const auto right = is_port(links.right) ? ports[links.right & ~port_bit] :
+            PortFlux<T>{faces[i].mass, faces[i].left_momentum};
+        return {left, right};
+    };
+
+    const auto accumulate_volumes = [&](double weight) {
+        double inward = 0;
+        double gross = 0;
+        for (const auto& boundary : input.boundaries) {
+            const auto mass = ports[boundary.port].mass;
+            inward += input.ports[boundary.port].end == left_end ? mass : -mass;
+            gross += std::abs(mass);
+        }
+        output.boundary_volume += weight * inward;
+        output.gross_boundary_volume += weight * gross;
+    };
+
+    const auto choose_dt = [&](double time, double target) -> double {
+        const double max_rate = *std::max_element(max_rates.begin(), max_rates.end());
+        const double remaining = target - time;
+        double dt = std::min(remaining, options.max_step);
+        if (max_rate > 0) {
+            dt = std::min(dt, effective_cfl / max_rate);
+        }
+        if (!(dt > 0 && time + dt > time)) {
+            throw std::runtime_error("CPU time step underflow at t=" + std::to_string(time));
+        }
+        return dt;
+    };
+
+    const auto compute_reconstructions = [&](const std::vector<State<T>>& state_in) {
+        run_tiles(tiles, [&](std::size_t tile) {
+            const auto begin = tile * count / tiles;
+            const auto end = (tile + 1) * count / tiles;
+            for (auto i = begin; i < end; ++i) {
+                const auto link = input.links[i];
+                const bool has_left = !is_port(link.left);
+                const bool has_right = !is_port(link.right);
+                const auto& cell = cells[i];
+                const auto state = state_in[i];
+                reconstructions[i] = reconstruct_cell(
+                    cell, state,
+                    has_left, has_left ? cells[link.left] : cell,
+                    has_left ? state_in[link.left] : state,
+                    has_right, has_right ? cells[link.right] : cell,
+                    has_right ? state_in[link.right] : state);
+            }
+        });
+    };
+
+    const auto compute_muscl_fluxes = [&](T forcing_time, T state_dt) {
+        std::fill(invalid_ports.begin(), invalid_ports.end(), 0);
+        run_tiles(tiles, [&](std::size_t tile) {
+            const auto begin = tile * count / tiles;
+            const auto end = (tile + 1) * count / tiles;
+            for (auto i = begin; i < end; ++i) {
+                const Index right = input.links[i].right;
+                if (!is_port(right)) {
+                    faces[i] = muscl_flux(reconstructions[i].right, reconstructions[right].left);
+                }
+            }
+
+            const auto boundary_count = boundaries.size();
+            for (auto i = tile * boundary_count / tiles;
+                 i < (tile + 1) * boundary_count / tiles; ++i) {
+                const auto boundary = boundaries[i];
+                const auto port = input.ports[boundary.port];
+                const auto face = endpoint_face(port, reconstructions[port.cell]);
+                auto flux = boundary_flux(face_geometry(face), face_state(face), port,
+                                          boundary, forcing_time, boundary_samples.data());
+                flux.momentum += face.pressure_correction;
+                if (!is_finite_flux(flux)) {
+                    invalid_ports[tile] = 1;
+                }
+                ports[boundary.port] = flux;
+            }
+
+            const auto junction_count = input.junctions.size();
+            for (auto i = tile * junction_count / tiles;
+                 i < (tile + 1) * junction_count / tiles; ++i) {
+                const auto junction = input.junctions[i];
+                const auto first = input.ports[junction.ports[0]];
+                const auto second = input.ports[junction.ports[1]];
+                const auto third = input.ports[junction.ports[2]];
+                const auto f1 = endpoint_face(first, reconstructions[first.cell]);
+                const auto f2 = endpoint_face(second, reconstructions[second.cell]);
+                const auto f3 = endpoint_face(third, reconstructions[third.cell]);
+                auto flux = junction_flux(face_geometry(f1), face_state(f1), first,
+                                          face_geometry(f2), face_state(f2), second,
+                                          face_geometry(f3), face_state(f3), third);
+                flux.first.momentum += f1.pressure_correction;
+                flux.second.momentum += f2.pressure_correction;
+                flux.third.momentum += f3.pressure_correction;
+                if (!is_finite_flux(flux.first) || !is_finite_flux(flux.second) ||
+                    !is_finite_flux(flux.third)) {
+                    invalid_ports[tile] = 1;
+                }
+                ports[junction.ports[0]] = flux.first;
+                ports[junction.ports[1]] = flux.second;
+                ports[junction.ports[2]] = flux.third;
+            }
+        });
+        if (std::any_of(invalid_ports.begin(), invalid_ports.end(),
+                        [](unsigned char v) { return v != 0; })) {
+            throw std::runtime_error("CPU solver found an unsupported or nonfinite boundary or junction flux");
+        }
+        accumulate_volumes(0.5 * state_dt);
+    };
+
+    if (second_order) {
+        run_tiles(tiles, [&](std::size_t tile) {
+            const auto begin = tile * count / tiles;
+            const auto end = (tile + 1) * count / tiles;
+            T max_rate = 0;
+            for (auto i = begin; i < end; ++i) {
+                max_rate = std::max(max_rate, cfl_rate(cells[i], current[i]));
+            }
+            max_rates[tile] = max_rate;
+        });
+    }
 
     double time = 0;
     for (std::size_t frame = 1; frame < times.size(); ++frame) {
         const double target = times[frame];
         while (time < target) {
-            run_tiles(tiles, [&](std::size_t tile) {
-                const auto begin = tile * count / tiles;
-                const auto end = (tile + 1) * count / tiles;
-                T max_rate = 0;
-                Index cached_index = port_bit;
-                detail::Water<T> cached_water{};
-                for (auto i = begin; i < end; ++i) {
-                    const auto& cell = cells[i];
-                    const auto water = i == cached_index ? cached_water : detail::water(cell, current[i]);
-                    max_rate = std::max(max_rate, detail::rate(cell, water));
-                    const Index right = input.links[i].right;
-                    if (!is_port(right)) {
-                        const auto& neighbor = cells[right];
-                        cached_water = detail::water(neighbor, current[right]);
-                        faces[i] = detail::reconstructed_flux(cell, water, neighbor, cached_water);
-                    }
-                    cached_index = right;
-                }
-                max_rates[tile] = max_rate;
-
-                const auto boundary_count = boundaries.size();
-                for (auto i = tile * boundary_count / tiles;
-                     i < (tile + 1) * boundary_count / tiles; ++i) {
-                    const auto boundary = boundaries[i];
-                    const auto port = input.ports[boundary.port];
-                    ports[boundary.port] = boundary_flux(cells[port.cell], current[port.cell],
-                        port, boundary, static_cast<T>(time), boundary_samples.data());
-                }
-
-                const auto junction_count = input.junctions.size();
-                for (auto i = tile * junction_count / tiles;
-                     i < (tile + 1) * junction_count / tiles; ++i) {
-                    const auto junction = input.junctions[i];
-                    const auto first = input.ports[junction.ports[0]];
-                    const auto second = input.ports[junction.ports[1]];
-                    const auto third = input.ports[junction.ports[2]];
-                    const auto flux = junction_flux(cells[first.cell], current[first.cell], first,
-                                                    cells[second.cell], current[second.cell], second,
-                                                    cells[third.cell], current[third.cell], third);
-                    ports[junction.ports[0]] = flux.first;
-                    ports[junction.ports[1]] = flux.second;
-                    ports[junction.ports[2]] = flux.third;
-                }
-            });
-
-            const double max_rate = *std::max_element(max_rates.begin(), max_rates.end());
             const double remaining = target - time;
-            double dt = std::min(remaining, options.max_step);
-            if (max_rate > 0) {
-                dt = std::min(dt, options.cfl / max_rate);
-            }
-            if (!(dt > 0 && time + dt > time)) {
-                throw std::runtime_error("CPU time step underflow at t=" + std::to_string(time));
-            }
-            const T state_dt = static_cast<T>(dt);
+            double dt = 0;
+            if (second_order) {
+                dt = choose_dt(time, target);
+                const T state_dt = static_cast<T>(dt);
 
-            run_tiles(tiles, [&](std::size_t tile) {
-                const auto begin = tile * count / tiles;
-                const auto end = (tile + 1) * count / tiles;
-                for (auto i = begin; i < end; ++i) {
-                    const auto links = input.links[i];
-                    const auto left = is_port(links.left) ? ports[links.left & ~port_bit] :
-                        PortFlux<T>{faces[links.left].mass, faces[links.left].right_momentum};
-                    const auto right = is_port(links.right) ? ports[links.right & ~port_bit] :
-                        PortFlux<T>{faces[i].mass, faces[i].left_momentum};
-                    const auto updated = advance(cells[i], current[i], left, right, state_dt);
-                    if (!(updated.area >= 0 && std::isfinite(updated.area) &&
-                          std::isfinite(updated.discharge))) {
-                        invalid_cells[tile] = i;
-                        return;
+                run_tiles(tiles, [&](std::size_t tile) {
+                    const auto begin = tile * count / tiles;
+                    const auto end = (tile + 1) * count / tiles;
+                    for (auto i = begin; i < end; ++i) {
+                        base[i] = drag_half_step(cells[i], current[i], state_dt);
                     }
-                    next[i] = updated;
-                }
-            });
-            const auto invalid = *std::min_element(invalid_cells.begin(), invalid_cells.end());
-            if (invalid != count) {
-                throw std::runtime_error("Invalid CPU state at cell " + std::to_string(invalid) +
-                                         ", t=" + std::to_string(time + dt));
-            }
+                });
 
-            double inward = 0;
-            double gross = 0;
-            for (const auto& boundary : input.boundaries) {
-                const auto mass = ports[boundary.port].mass;
-                inward += input.ports[boundary.port].end == left_end ? mass : -mass;
-                gross += std::abs(mass);
+                compute_reconstructions(base);
+                compute_muscl_fluxes(static_cast<T>(time), state_dt);
+
+                std::fill(invalid_rk_cells.begin(), invalid_rk_cells.end(), 0);
+                run_tiles(tiles, [&](std::size_t tile) {
+                    const auto begin = tile * count / tiles;
+                    const auto end = (tile + 1) * count / tiles;
+                    for (auto i = begin; i < end; ++i) {
+                        const auto [left, right] = cell_fluxes(i);
+                        Cell<T> inviscid = cells[i];
+                        inviscid.manning = T(0);
+                        const auto updated = advance(inviscid, base[i], left, right, state_dt);
+                        if (!valid_state(updated)) {
+                            invalid_rk_cells[tile] = 1;
+                            return;
+                        }
+                        stage[i] = updated;
+                    }
+                });
+                if (std::any_of(invalid_rk_cells.begin(), invalid_rk_cells.end(),
+                                [](unsigned char v) { return v != 0; })) {
+                    throw std::runtime_error("CPU SSPRK2 stage produced a nonfinite hydraulic state or negative area");
+                }
+
+                compute_reconstructions(stage);
+                compute_muscl_fluxes(static_cast<T>(time + dt), state_dt);
+
+                std::fill(invalid_rk_cells.begin(), invalid_rk_cells.end(), 0);
+                std::fill(invalid_cells.begin(), invalid_cells.end(), count);
+                run_tiles(tiles, [&](std::size_t tile) {
+                    const auto begin = tile * count / tiles;
+                    const auto end = (tile + 1) * count / tiles;
+                    T max_rate = 0;
+                    for (auto i = begin; i < end; ++i) {
+                        const auto [left, right] = cell_fluxes(i);
+                        Cell<T> inviscid = cells[i];
+                        inviscid.manning = T(0);
+                        const auto euler = advance(inviscid, stage[i], left, right, state_dt);
+                        if (!valid_state(euler)) {
+                            invalid_rk_cells[tile] = 1;
+                            return;
+                        }
+                        const State<T> combined{T(0.5) * base[i].area + T(0.5) * euler.area,
+                                                T(0.5) * base[i].discharge + T(0.5) * euler.discharge};
+                        const auto updated = drag_half_step(cells[i], combined, state_dt);
+                        const T rate = cfl_rate(cells[i], updated);
+                        if (!valid_state(updated) || !std::isfinite(rate) || rate < T(0)) {
+                            invalid_cells[tile] = i;
+                            return;
+                        }
+                        max_rate = std::max(max_rate, rate);
+                        next[i] = updated;
+                    }
+                    max_rates[tile] = max_rate;
+                });
+                if (std::any_of(invalid_rk_cells.begin(), invalid_rk_cells.end(),
+                                [](unsigned char v) { return v != 0; })) {
+                    throw std::runtime_error("CPU SSPRK2 stage produced a nonfinite hydraulic state or negative area");
+                }
+                const auto invalid = *std::min_element(invalid_cells.begin(), invalid_cells.end());
+                if (invalid != count) {
+                    throw std::runtime_error("Invalid CPU state at cell " + std::to_string(invalid) +
+                                             ", t=" + std::to_string(time + dt));
+                }
+            } else {
+                run_tiles(tiles, [&](std::size_t tile) {
+                    const auto begin = tile * count / tiles;
+                    const auto end = (tile + 1) * count / tiles;
+                    T max_rate = 0;
+                    Index cached_index = port_bit;
+                    detail::Water<T> cached_water{};
+                    for (auto i = begin; i < end; ++i) {
+                        const auto& cell = cells[i];
+                        const auto water = i == cached_index ? cached_water : detail::water(cell, current[i]);
+                        max_rate = std::max(max_rate, detail::rate(cell, water));
+                        const Index right = input.links[i].right;
+                        if (!is_port(right)) {
+                            const auto& neighbor = cells[right];
+                            cached_water = detail::water(neighbor, current[right]);
+                            faces[i] = detail::reconstructed_flux(cell, water, neighbor, cached_water);
+                        }
+                        cached_index = right;
+                    }
+                    max_rates[tile] = max_rate;
+
+                    const auto boundary_count = boundaries.size();
+                    for (auto i = tile * boundary_count / tiles;
+                         i < (tile + 1) * boundary_count / tiles; ++i) {
+                        const auto boundary = boundaries[i];
+                        const auto port = input.ports[boundary.port];
+                        const auto flux = boundary_flux(cells[port.cell], current[port.cell],
+                            port, boundary, static_cast<T>(time), boundary_samples.data());
+                        if (!is_finite_flux(flux)) {
+                            invalid_ports[tile] = 1;
+                        }
+                        ports[boundary.port] = flux;
+                    }
+
+                    const auto junction_count = input.junctions.size();
+                    for (auto i = tile * junction_count / tiles;
+                         i < (tile + 1) * junction_count / tiles; ++i) {
+                        const auto junction = input.junctions[i];
+                        const auto first = input.ports[junction.ports[0]];
+                        const auto second = input.ports[junction.ports[1]];
+                        const auto third = input.ports[junction.ports[2]];
+                        const auto flux = junction_flux(cells[first.cell], current[first.cell], first,
+                                                        cells[second.cell], current[second.cell], second,
+                                                        cells[third.cell], current[third.cell], third);
+                        if (!is_finite_flux(flux.first) || !is_finite_flux(flux.second) ||
+                            !is_finite_flux(flux.third)) {
+                            invalid_ports[tile] = 1;
+                        }
+                        ports[junction.ports[0]] = flux.first;
+                        ports[junction.ports[1]] = flux.second;
+                        ports[junction.ports[2]] = flux.third;
+                    }
+                });
+
+                if (std::any_of(invalid_ports.begin(), invalid_ports.end(),
+                                [](unsigned char v) { return v != 0; })) {
+                    throw std::runtime_error("CPU solver found an unsupported or nonfinite boundary or junction flux");
+                }
+
+                dt = choose_dt(time, target);
+                const T state_dt = static_cast<T>(dt);
+
+                run_tiles(tiles, [&](std::size_t tile) {
+                    const auto begin = tile * count / tiles;
+                    const auto end = (tile + 1) * count / tiles;
+                    for (auto i = begin; i < end; ++i) {
+                        const auto [left, right] = cell_fluxes(i);
+                        const auto updated = advance(cells[i], current[i], left, right, state_dt);
+                        if (!valid_state(updated)) {
+                            invalid_cells[tile] = i;
+                            return;
+                        }
+                        next[i] = updated;
+                    }
+                });
+                const auto invalid = *std::min_element(invalid_cells.begin(), invalid_cells.end());
+                if (invalid != count) {
+                    throw std::runtime_error("Invalid CPU state at cell " + std::to_string(invalid) +
+                                             ", t=" + std::to_string(time + dt));
+                }
+
+                accumulate_volumes(state_dt);
             }
-            output.boundary_volume += state_dt * inward;
-            output.gross_boundary_volume += state_dt * gross;
 
             time = dt == remaining ? target : time + dt;
             ++output.steps;
@@ -170,11 +389,12 @@ Result solve(const Case& input, const Options& options, const std::vector<Cell<T
 
 } // namespace
 
-Result solve_cpu(const Case& input, const Options& options) {
-    return solve(input, options, input.cells, input.initial, input.boundaries, input.boundary_samples);
+Result solve_cpu(const Case& input, const Options& options, Scheme scheme) {
+    return solve(input, options, scheme, input.cells, input.initial, input.boundaries,
+                 input.boundary_samples);
 }
 
-Result solve_cpu_fp32(const Case& input, const Options& options) {
+Result solve_cpu_fp32(const Case& input, const Options& options, Scheme scheme) {
     std::vector<Cell<float>> cells;
     std::vector<State<float>> initial;
     std::vector<Boundary<float>> boundaries;
@@ -206,7 +426,7 @@ Result solve_cpu_fp32(const Case& input, const Options& options) {
             }
         }
     }
-    return solve(input, options, cells, std::move(initial), boundaries, samples);
+    return solve(input, options, scheme, cells, std::move(initial), boundaries, samples);
 }
 
 } // namespace hydro

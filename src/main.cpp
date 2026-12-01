@@ -22,7 +22,7 @@ enum class Backend { metal, cpu, cpu_fp32, both, all };
 struct Arguments {
     std::string_view command;
     Backend backend = Backend::metal;
-    MetalScheme scheme = MetalScheme::first_order;
+    Scheme scheme = Scheme::first_order;
     std::vector<Index> sizes;
     std::uint64_t seed = 1;
     unsigned repeats = 1;
@@ -42,7 +42,7 @@ void usage(std::ostream& out) {
 
 Case options: --seed N --hours N --sample-seconds N --cpu-threads N
               --batch-steps N --metallib PATH --split-rejoin
-              --scheme first|second (second requires --backend metal)
+              --scheme first|second
 Defaults: 72 hours, seed 1, samples every 900 seconds. Run uses 100,000 cells.
           Benchmark uses 100,000 and 1,000,000 cells on both backends.
           Use --backend all to include the same-precision CPU FP32 baseline.
@@ -90,9 +90,9 @@ Arguments parse(int argc, char** argv) {
         } else if (flag == "--metallib") {
             args.metallib = value;
         } else if (flag == "--scheme") {
-            if (value == "first") args.scheme = MetalScheme::first_order;
-            else if (value == "second") args.scheme = MetalScheme::second_order;
-            else throw std::invalid_argument("invalid Metal scheme");
+            if (value == "first") args.scheme = Scheme::first_order;
+            else if (value == "second") args.scheme = Scheme::second_order;
+            else throw std::invalid_argument("invalid scheme");
         } else if (flag == "--cells" && !verification) {
             const auto cells = number<Index>(value, flag);
             if (cells < 3 || cells >= port_bit || (!benchmark && !args.sizes.empty()) ||
@@ -126,9 +126,6 @@ Arguments parse(int argc, char** argv) {
     if (!verification && args.sizes.empty()) {
         args.sizes.push_back(100'000);
         if (benchmark) args.sizes.push_back(1'000'000);
-    }
-    if (args.scheme == MetalScheme::second_order && args.backend != Backend::metal) {
-        throw std::invalid_argument("second-order runs require the Metal backend");
     }
     return args;
 }
@@ -171,8 +168,8 @@ TimedRun timed_run(const Arguments& args, const Case& input, const std::vector<d
     const auto start = Clock::now();
     Result result;
     if (backend == Backend::metal) result = solve_metal(input, args.options, args.metallib, args.scheme);
-    else if (backend == Backend::cpu_fp32) result = solve_cpu_fp32(input, args.options);
-    else result = solve_cpu(input, args.options);
+    else if (backend == Backend::cpu_fp32) result = solve_cpu_fp32(input, args.options, args.scheme);
+    else result = solve_cpu(input, args.options, args.scheme);
     if (result.samples.size() != times.size() * input.gauges.size() ||
         result.final.size() != input.cells.size() || result.steps == 0 ||
         !std::isfinite(result.boundary_volume) || !std::isfinite(result.gross_boundary_volume) ||
@@ -349,7 +346,7 @@ int main(int argc, char** argv) {
     try {
         const auto args = parse(argc, argv);
         if (args.command == "verify") {
-            if (args.scheme == MetalScheme::second_order) verify_second_order(args.metallib);
+            if (args.scheme == Scheme::second_order) verify_second_order(args.metallib, args.backend == Backend::metal);
             else verify(args.metallib, args.backend == Backend::metal);
             return 0;
         }

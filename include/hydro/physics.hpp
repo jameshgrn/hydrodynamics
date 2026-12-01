@@ -23,6 +23,13 @@ using std::sqrt;
 
 template<class T> inline T smaller(T a, T b) { return a < b ? a : b; }
 template<class T> inline T larger(T a, T b) { return a > b ? a : b; }
+template<class T> inline bool isfinite_val(T value) {
+#ifdef __METAL_VERSION__
+    return metal::isfinite(value);
+#else
+    return std::isfinite(value);
+#endif
+}
 template<class T> inline T gravity() { return T(9.80665); }
 template<class T> inline T dry_depth() { return T(1e-5); }
 

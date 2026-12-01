@@ -29,7 +29,7 @@ struct Cell {
     T side_slope;
     T dx;
     T manning;
-    T cfl_dx; // Minimum length of this cell and its same-reach neighbors.
+    T cfl_dx; // Minimum length of this cell and its adjacent cells, including across junctions.
 };
 
 template<class T>

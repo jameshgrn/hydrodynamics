@@ -90,6 +90,7 @@ Event make_event(Index resolution) {
             input.junctions.push_back({{2 * (2 * r + 1) + 1, 2 * (2 * r + 2) + 1, 2 * r}});
         }
     }
+    set_cfl_lengths(event.input);
     input.boundaries.push_back({1, stage_boundary, 5.0, 0.82, 0.04 * duration, 0.40 * duration});
     for (std::size_t i = 0; i < stations.size(); ++i) {
         const auto station = stations[i];
@@ -266,8 +267,8 @@ void race(const Path& metallib, const Path& output) {
                                     "scaled_q_error,arrival_error_s,mass_error_fraction,min_outlet_q,pass\n";
     results << header;
     std::cout << header;
-    const auto run = [&](const Event& event, Index resolution, MetalScheme scheme, unsigned repeat) {
-        const std::string label = scheme == MetalScheme::first_order ? "first" : "second";
+    const auto run = [&](const Event& event, Index resolution, Scheme scheme, unsigned repeat) {
+        const std::string label = scheme == Scheme::first_order ? "first" : "second";
         const auto start = Clock::now();
         Result result;
         try {
@@ -303,7 +304,7 @@ void race(const Path& metallib, const Path& output) {
         return pass;
     };
     std::array<std::vector<Index>, 2> passing;
-    const std::array schemes{MetalScheme::first_order, MetalScheme::second_order};
+    const std::array schemes{Scheme::first_order, Scheme::second_order};
     for (const Index resolution : resolutions) {
         const auto event = make_event(resolution);
         validate(event.input, options);
@@ -380,13 +381,13 @@ SteadySection steady_section(double x) {
     return {stage - h, width, side, {area, discharge}};
 }
 
-void convergence(const Path& metallib) {
+void convergence(bool use_metal, const Path& metallib) {
     Options options;
     options.duration = 240;
     options.sample_interval = options.duration;
     std::cout << "exact_case,scheme,cells,mean_area_error_m2,mean_q_error_m3_s,area_order,q_order\n";
     for (const bool steady : {false, true}) {
-        for (const auto scheme : {MetalScheme::first_order, MetalScheme::second_order}) {
+        for (const auto scheme : {Scheme::first_order, Scheme::second_order}) {
             double last_area = 0;
             double last_q = 0;
             double observed_area = 0;
@@ -404,7 +405,8 @@ void convergence(const Path& metallib) {
                     input.links.push_back({(i + n - 1) % n, (i + 1) % n});
                 }
                 validate(input, options);
-                const auto result = solve_metal(input, options, metallib, scheme);
+                const auto result = use_metal ? solve_metal(input, options, metallib, scheme)
+                                              : solve_cpu(input, options, scheme);
                 double area = 0;
                 double discharge = 0;
                 for (Index i = 0; i < n; ++i) {
@@ -421,12 +423,12 @@ void convergence(const Path& metallib) {
                     observed_q = q_order;
                 }
                 std::cout << (steady ? "variable-section-steady" : "nonlinear-wave") << ','
-                          << (scheme == MetalScheme::first_order ? "first" : "second") << ',' << n << ','
+                          << (scheme == Scheme::first_order ? "first" : "second") << ',' << n << ','
                           << area << ',' << discharge << ',' << area_order << ',' << q_order << std::endl;
                 last_area = area;
                 last_q = discharge;
             }
-            if (scheme == MetalScheme::second_order && (observed_area < 1.6 || observed_q < 1.6)) {
+            if (scheme == Scheme::second_order && (observed_area < 1.6 || observed_q < 1.6)) {
                 throw std::runtime_error("second-order convergence gate failed");
             }
         }
@@ -447,12 +449,17 @@ int main(int argc, char** argv) {
             std::filesystem::create_directories(argv[2]);
             reference(argv[2], static_cast<hydro::Index>(coarse), static_cast<hydro::Index>(fine));
         } else if (command == "convergence" && argc == 3) {
-            convergence(argv[2]);
+            const std::string_view target = argv[2];
+            if (target == "--cpu") {
+                convergence(false, {});
+            } else {
+                convergence(true, target);
+            }
         } else if (command == "race" && argc == 4) {
             race(argv[2], argv[3]);
         } else {
             std::cerr << "usage: hydro_accuracy reference OUT [COARSE FINE]\n"
-                      << "       hydro_accuracy convergence METALLIB\n"
+                      << "       hydro_accuracy convergence [--cpu|METALLIB]\n"
                       << "       hydro_accuracy race METALLIB OUT\n";
             return 2;
         }
