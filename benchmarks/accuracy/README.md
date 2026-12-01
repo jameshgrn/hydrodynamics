@@ -37,6 +37,6 @@ The 2,048 to 4,096 reference refinement moved sampled stage by at most 0.288 mm,
 
 Second order reached the common tolerance 5.97× faster on this event. The accepted reference, grid sweep, hydrographs, and repeat timings are in `bench-results/optimization/final/matched`. Both FP64 grids and the refinement check are in `bench-results/optimization/accuracy`.
 
-The 72-hour million-cell fixture uses a different, fixed grid. In single runs it took 4.66 s with first order and 57.49 s with second order. Second order completed 26,679 steps, reproduced flow reversal, and had a volume residual of 14.6 parts per million of gross boundary flow. The fixed-grid check and the accuracy race measure different workloads.
+The 72-hour million-cell fixture uses a different, fixed grid. In single runs it took 2.10 s with first order and 34.77 s with second order. Second order completed 26,740 steps, reproduced flow reversal, and had a volume residual of 0.177 parts per billion of gross boundary flow. The fixed-grid check and the accuracy race measure different workloads.
 
 Two launch-fusion trials reproduced the same hydrographs and gave mixed timing results across the matched grid and a 100,000-cell test. The integrated build uses separate RK passes. The paired launch trials are in `bench-results/optimization/second-fast/pairs`.

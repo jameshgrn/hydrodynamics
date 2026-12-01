@@ -13,10 +13,10 @@ The steady switch occurs at 26,964 m³/s, the discharge for which the Manning no
 
 | Cell length | Cells | M1 max depth error | M2 max depth error | Volume residual as share of gross boundary volume |
 | --- | ---: | ---: | ---: | ---: |
-| 1,000 m | 700 | 0.18 mm | 1.07 cm | 0.024% |
-| 500 m | 1,400 | 0.08 mm | 1.89 cm | 0.044% |
+| 1,000 m | 700 | 0.20 mm | 0.33 mm | 2.45 × 10⁻⁹ |
+| 500 m | 1,400 | 0.09 mm | 0.31 mm | 4.56 × 10⁻¹⁰ |
 
-The switch and lag are consistent across the two grids. The finer grid has a larger high-flow depth error and volume residual. The table reports the errors against the independent steady reference at the cell centers. The 500 m run took 21.5 s wall time on an M3 Max, including writing the sampled profiles.
+The switch and lag are consistent across the two grids, and Kahan-compensated wetted-area updates keep both steady errors below a third of a millimetre. The table reports the errors against the independent steady reference at the cell centers. The 500 m run took 19.9 s wall time on an M3 Max, including writing the sampled profiles.
 
 ## Reproduce
 
@@ -25,11 +25,11 @@ Build `hydro_observed` and `hydro.metallib` with the main CMake build. The scrip
 ```sh
 for count in 700 1400; do
   out="bench-results/backwater/cells-$count"
-  python3 benchmarks/backwater/transition.py prepare "$out" --cells "$count"
+  uv run python benchmarks/backwater/transition.py prepare "$out" --cells "$count"
   build/hydro_observed "$out/case.txt" build/hydro.metallib "$out/hydrographs.csv" second
-  python3 benchmarks/backwater/transition.py score "$out"
+  uv run python benchmarks/backwater/transition.py score "$out"
 done
-python3 benchmarks/backwater/render.py bench-results/backwater/cells-1400 --video
+uv run python benchmarks/backwater/render.py bench-results/backwater/cells-1400 --video
 ```
 
 `profiles.png` and `profiles.pdf` show the two settled profiles and the independent reference. `coastal_switch.mp4` shows the bed, water surface, normal-flow elevation at the local discharge, and fixed coastal stage on one axis. The video pauses at the sample closest to the near-mouth threshold crossing. Its lower panel tracks the upstream and near-mouth discharges through the ramp.
