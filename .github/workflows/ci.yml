@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-and-test:
+    name: Build, Lint, and Test (macOS Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure Xcode Metal toolchain is installed
+        run: |
+          if ! xcrun -sdk macosx -find metal >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+
+      - name: Configure and build C++ and Metal targets
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+
+      - name: Run CPU CTest verification and convergence suites
+        run: ctest --test-dir build -L cpu --output-on-failure
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync Python environment
+        run: uv sync --python 3.12 --extra tabular --group dev
+
+      - name: Run ruff and ty checks
+        run: |
+          uv run ruff check python tests benchmarks
+          uv run ruff format --check python tests benchmarks/lower_mississippi/swot_inversion.py benchmarks/lower_mississippi/swot_real_inversion.py
+          uv run ty check python tests benchmarks/lower_mississippi/swot_inversion.py benchmarks/lower_mississippi/swot_real_inversion.py
+
+      - name: Run Python test suite
+        run: uv run pytest -q -m "not metal"
