@@ -233,9 +233,9 @@ def test_datetime64_epoch_imperative_tabular_duckdb_polars_xarray_and_bundles(tm
 
     # Zero-copy DuckDB query on `timestamp` column via Arrow PyCapsule.
     con = duckdb.connect()
-    row = con.sql("SELECT COUNT(*), MIN(timestamp), MAX(timestamp) FROM res").fetchone()
-    assert row is not None
-    assert row[0] == 9
+    rows = con.sql("SELECT COUNT(*), MIN(timestamp), MAX(timestamp) FROM res").fetchall()
+    assert len(rows) == 1
+    assert rows[0][0] == 9
 
     df_pd = res.to_dataframe()
     df_pl = pl.DataFrame(res)
