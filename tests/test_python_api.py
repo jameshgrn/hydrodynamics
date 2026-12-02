@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any, Literal, cast
+
 import numpy as np
 import pytest
 
@@ -32,7 +34,7 @@ def test_struct_dtypes_and_missing_library(monkeypatch: pytest.MonkeyPatch, tmp_
 
 
 @pytest.mark.parametrize("scheme", ["first", "second"])
-def test_lake_at_rest_nonprismatic(scheme: str) -> None:
+def test_lake_at_rest_nonprismatic(scheme: Literal["first", "second"]) -> None:
     count = 193
     i = np.arange(count, dtype=np.float64)
     x = (i - 96.0) / 22.0
@@ -63,7 +65,7 @@ def test_lake_at_rest_nonprismatic(scheme: str) -> None:
         duration=1200.0,
         sample_interval=120.0,
         backend="cpu",
-        scheme=scheme,  # type: ignore[arg-type]
+        scheme=scheme,
     )
     final_stage = _trapezoidal_stage(bed, width, side_slope, result.final_area)
     stage_drift = float(np.max(np.abs(final_stage - initial_stage)))
@@ -269,8 +271,7 @@ def test_metal_cpu_fp64_parity() -> None:
         metal_res = net.solve(duration=1800.0, sample_interval=180.0, backend="metal", scheme="second")
     except RuntimeError as exc:
         if "no Metal device available" in str(exc):
-            # pytest._with_exception confuses ty's overload/signature checker
-            pytest.skip("no Metal device available")  # ty: ignore[invalid-argument-type, too-many-positional-arguments]
+            cast(Any, pytest.skip)("no Metal device available")
         raise
 
     assert metal_res.device
@@ -339,9 +340,9 @@ def test_auto_backend_crossover_and_fallback(monkeypatch: pytest.MonkeyPatch, tm
     assert hydro.resolve_backend("metal", cell_count=10, scheme="second", metallib=fake_metallib) == "metal"
 
     with pytest.raises(ValueError, match="unknown backend"):
-        hydro.resolve_backend("cuda", cell_count=100)  # type: ignore[arg-type]
+        hydro.resolve_backend(cast(Any, "cuda"), cell_count=100)
     with pytest.raises(ValueError, match="unknown scheme"):
-        hydro.resolve_backend("auto", cell_count=100, scheme="third")  # type: ignore[arg-type]
+        hydro.resolve_backend("auto", cell_count=100, scheme=cast(Any, "third"))
     with pytest.raises(ValueError, match="non-negative"):
         hydro.resolve_backend("auto", cell_count=-1)
 

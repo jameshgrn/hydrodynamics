@@ -92,7 +92,7 @@ def test_duckdb_sql_topology_and_direct_result_query() -> None:
     assert summary[0][2] > 0.0
 
     arrow_from_capsule = pa.table(res)
-    pl_from_capsule = pl.from_arrow(res)
+    pl_from_capsule = pl.DataFrame(res)
     assert isinstance(pl_from_capsule, pl.DataFrame)
     assert arrow_from_capsule.num_rows == len(res.times) * 2
     assert pl_from_capsule.shape == (len(res.times) * 2, 10)
