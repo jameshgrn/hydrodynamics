@@ -9,14 +9,72 @@ template<class T> inline bool valid_state(State<T> state) {
            detail::isfinite_val(state.discharge);
 }
 
-template<class T> inline State<T> drag_half_step(Cell<T> cell, State<T> state, T dt) {
-    if (state.area <= area(cell, detail::dry_depth<T>())) {
-        state.discharge = T(0);
-    } else if (cell.manning != T(0) && state.discharge != T(0)) {
-        state.discharge = detail::manning_discharge(cell, state.area, state.discharge,
-                                                    depth(cell, state.area), T(0.5) * dt);
+template<class T>
+struct RKCarry {
+    T delta_area;
+    T q_part;
+    T theta;
+};
+
+template<class T>
+struct IMEXStage1 {
+    T q1;
+    T q_part;
+    T theta;
+};
+
+template<class T>
+inline IMEXStage1<T> imex_stage1(Cell<T> cell, State<T> u0, T a1, T dq1, T dt) {
+    const T dry_a = area(cell, detail::dry_depth<T>());
+    if (a1 <= dry_a) {
+        return {T(0), T(0.5) * u0.discharge, T(0.5)};
     }
-    return state;
+    const T q1_exp = u0.discharge + dq1;
+    if (cell.manning == T(0)) {
+        return {q1_exp, u0.discharge + T(0.5) * dq1, T(0.5)};
+    }
+    T theta = T(1);
+    T d0 = T(0);
+    T c_stage1 = T(0);
+    if (u0.area > dry_a) {
+        const T h0 = depth(cell, u0.area);
+        c_stage1 = detail::manning_coeff(cell, u0.area, h0);
+        if (u0.discharge != T(0)) {
+            const T abs_q0 = detail::fabs(u0.discharge);
+            const T xi = dt * c_stage1 * abs_q0;
+            theta = T(0.5) + T(0.5) * (xi * xi) / (T(1) + xi * xi);
+            d0 = c_stage1 * abs_q0 * u0.discharge;
+        }
+    } else if (q1_exp != T(0)) {
+        const T h1 = depth(cell, a1);
+        c_stage1 = detail::manning_coeff(cell, a1, h1);
+    }
+    const T q1 = q1_exp == T(0) ? T(0) : detail::solve_quadratic_drag(q1_exp, dt * c_stage1);
+    const T q_part = u0.discharge + T(0.5) * dq1 - (T(1) - theta) * dt * d0;
+    return {q1, q_part, theta};
+}
+
+template<bool KeepDepth, class T>
+inline detail::UpdatedCell<T> imex_stage2(Cell<T> cell, State<T> u0,
+                                          T q_part, T theta,
+                                          T a2, T euler_area, T dq2, T dt) {
+    const T dry_a = area(cell, detail::dry_depth<T>());
+    if (a2 <= dry_a) {
+        return {{a2, T(0)}, KeepDepth ? depth(cell, a2) : T(0)};
+    }
+    const T h2 = (KeepDepth || cell.manning != T(0)) ? depth(cell, a2) : T(0);
+    if (cell.manning == T(0)) {
+        const T q2 = euler_area <= dry_a ? T(0.5) * u0.discharge : (q_part + T(0.5) * dq2);
+        return {{a2, q2}, h2};
+    }
+    const T c2 = detail::manning_coeff(cell, a2, h2);
+    if (euler_area <= dry_a) {
+        const T q2 = detail::solve_quadratic_drag(T(0.5) * u0.discharge, T(0.5) * dt * c2);
+        return {{a2, q2}, h2};
+    }
+    const T rhs = q_part + T(0.5) * dq2;
+    const T q2 = detail::solve_quadratic_drag(rhs, theta * dt * c2);
+    return {{a2, q2}, h2};
 }
 
 template<class T>

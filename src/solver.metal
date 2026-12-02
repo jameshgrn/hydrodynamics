@@ -9,7 +9,7 @@ enum BufferSlot : uint {
     cell_slot, link_slot, port_slot, boundary_slot, junction_slot,
     state_in_slot, state_out_slot, flux_slot, options_slot, clock_slot,
     partial_slot, interval_slot, volume_slot, gauge_slot, sample_slot, error_slot,
-    rk_base_slot, rk_stage_slot, boundary_sample_slot,
+    rk_stage_slot, boundary_sample_slot,
     area_err_in_slot, area_err_out_slot, rk_delta_area_slot,
     source_bits_slot, source_span_slot, source_slot,
     rk_phase_slot

@@ -74,12 +74,12 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
     std::vector<State<T>> next(count);
     std::vector<InterfaceFlux<T>> faces(count); // Each cell owns its right face.
     std::vector<PortFlux<T>> ports(input.ports.size());
-    std::vector<State<T>> base;
     std::vector<State<T>> stage;
+    std::vector<RKCarry<T>> carries;
     std::vector<CellReconstruction<T>> reconstructions;
     if (second_order) {
-        base.resize(count);
         stage.resize(count);
+        carries.resize(count);
         reconstructions.resize(count);
     }
     std::vector<std::uint32_t> source_bits;
@@ -302,16 +302,8 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                 dt = choose_dt(time, target);
                 const T state_dt = static_cast<T>(dt);
 
-                run_tiles(tiles, [&](std::size_t tile) {
-                    const auto begin = tile * count / tiles;
-                    const auto end = (tile + 1) * count / tiles;
-                    for (auto i = begin; i < end; ++i) {
-                        base[i] = drag_half_step(cells[i], current[i], state_dt);
-                    }
-                });
-
-                compute_reconstructions(base);
-                compute_muscl_fluxes(base, static_cast<T>(time), time, state_dt);
+                compute_reconstructions(current);
+                compute_muscl_fluxes(current, static_cast<T>(time), time, state_dt);
 
                 std::fill(invalid_rk_cells.begin(), invalid_rk_cells.end(), 0);
                 run_tiles(tiles, [&](std::size_t tile) {
@@ -320,25 +312,31 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                     double lat_net = 0.0;
                     double lat_gross = 0.0;
                     for (auto i = begin; i < end; ++i) {
+                        const auto& cell = cells[i];
+                        const auto u0 = current[i];
                         const auto [left, right] = cell_fluxes(i);
-                        State<T> updated;
+                        const T ratio = state_dt / cell.dx;
+                        const T delta_a_face = ratio * (left.mass - right.mass);
+                        const T dq1_face = ratio * (left.momentum - right.momentum);
+                        detail::LateralIncrement<T> lat1{};
                         if (has_source(i)) {
                             const T q_lat = cell_lateral_q(i, static_cast<T>(time));
-                            const auto [st, vol] = advance_inviscid_lateral(
-                                cells[i], base[i], left, right, q_lat, state_dt);
-                            updated = st;
-                            lat_net += 0.5 * static_cast<double>(vol);
-                            lat_gross += 0.5 * std::abs(static_cast<double>(vol));
-                        } else {
-                            Cell<T> inviscid = cells[i];
-                            inviscid.manning = T(0);
-                            updated = advance(inviscid, base[i], left, right, state_dt);
+                            const T a_avail = std::max(T(0), u0.area + delta_a_face);
+                            const T u = detail::water(cell, u0).u;
+                            lat1 = detail::resolve_lateral(cell, u, a_avail, q_lat, state_dt);
+                            lat_net += 0.5 * static_cast<double>(lat1.volume);
+                            lat_gross += 0.5 * std::abs(static_cast<double>(lat1.volume));
                         }
+                        const T a1 = lat1.clamped_to_dry ? T(0) : (u0.area + delta_a_face + lat1.delta_area);
+                        const T dq1 = dq1_face + lat1.delta_discharge;
+                        const auto s1 = imex_stage1(cell, u0, a1, dq1, state_dt);
+                        const State<T> updated{a1, s1.q1};
                         if (!valid_state(updated)) {
                             invalid_rk_cells[tile] = 1;
                             return;
                         }
                         stage[i] = updated;
+                        carries[i] = {T(0), s1.q_part, s1.theta};
                     }
                     tile_lat_net[tile] += lat_net;
                     tile_lat_gross[tile] += lat_gross;
@@ -360,28 +358,33 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                     double lat_net = 0.0;
                     double lat_gross = 0.0;
                     for (auto i = begin; i < end; ++i) {
+                        const auto& cell = cells[i];
+                        const auto u0 = current[i];
+                        const auto u1 = stage[i];
+                        const auto carry = carries[i];
                         const auto [left, right] = cell_fluxes(i);
-                        State<T> euler;
+                        const T ratio = state_dt / cell.dx;
+                        const T delta_a_face2 = ratio * (left.mass - right.mass);
+                        detail::LateralIncrement<T> lat2{};
                         if (has_source(i)) {
-                            const T q_lat = cell_lateral_q(i, static_cast<T>(time + dt));
-                            const auto [st, vol] = advance_inviscid_lateral(
-                                cells[i], stage[i], left, right, q_lat, state_dt);
-                            euler = st;
-                            lat_net += 0.5 * static_cast<double>(vol);
-                            lat_gross += 0.5 * std::abs(static_cast<double>(vol));
-                        } else {
-                            Cell<T> inviscid = cells[i];
-                            inviscid.manning = T(0);
-                            euler = advance(inviscid, stage[i], left, right, state_dt);
+                            const T q_lat2 = cell_lateral_q(i, static_cast<T>(time + dt));
+                            const T a_avail2 = std::max(T(0), u1.area + delta_a_face2);
+                            const T u2 = detail::water(cell, u1).u;
+                            lat2 = detail::resolve_lateral(cell, u2, a_avail2, q_lat2, state_dt);
+                            lat_net += 0.5 * static_cast<double>(lat2.volume);
+                            lat_gross += 0.5 * std::abs(static_cast<double>(lat2.volume));
                         }
-                        if (!valid_state(euler)) {
+                        const T euler_area = lat2.clamped_to_dry ? T(0) : (u1.area + delta_a_face2 + lat2.delta_area);
+                        const T dq2 = ratio * (left.momentum - right.momentum) + lat2.delta_discharge;
+                        if (!(euler_area >= T(0) && std::isfinite(euler_area) && std::isfinite(dq2))) {
                             invalid_rk_cells[tile] = 1;
                             return;
                         }
-                        const State<T> combined{T(0.5) * base[i].area + T(0.5) * euler.area,
-                                                T(0.5) * base[i].discharge + T(0.5) * euler.discharge};
-                        const auto updated = drag_half_step(cells[i], combined, state_dt);
-                        const T rate = cfl_rate(cells[i], updated);
+                        const T a2 = T(0.5) * u0.area + T(0.5) * euler_area;
+                        const auto upd2 = imex_stage2<true>(
+                            cell, u0, carry.q_part, carry.theta, a2, euler_area, dq2, state_dt);
+                        const State<T> updated = upd2.state;
+                        const T rate = detail::rate(cell, detail::water(upd2.h, updated));
                         if (!valid_state(updated) || !std::isfinite(rate) || rate < T(0)) {
                             invalid_cells[tile] = i;
                             return;

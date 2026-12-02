@@ -98,20 +98,39 @@ inline InterfaceFlux<T> reconstructed_flux(Cell<T> left, Water<T> wl,
     const T bed_step = right.bed - left.bed;
     const T hl = larger(T(0), wl.h - larger(T(0), bed_step));
     const T hr = larger(T(0), wr.h - larger(T(0), -bed_step));
+    const bool wet_l = hl > dry_depth<T>();
+    const bool wet_r = hr > dry_depth<T>();
+    if (!wet_l && !wet_r) {
+        return {T(0), T(0), T(0)};
+    }
     const T width = smaller(left.width, right.width);
     const T side_slope = smaller(left.side_slope, right.side_slope);
     const T al = hl * (width + side_slope * hl);
     const T ar = hr * (width + side_slope * hr);
-    const T ql = wl.u * al;
-    const T qr = wr.u * ar;
-    const T speed = larger(fabs(wl.u) + wave_speed(al, width, side_slope, hl),
-                           fabs(wr.u) + wave_speed(ar, width, side_slope, hr));
-    const T mass = T(0.5) * (ql + qr - speed * (ar - al));
-    const T advection = T(0.5) * (ql * wl.u + qr * wr.u - speed * (qr - ql));
-    const T pressure_jump = T(0.5) * (pressure(width, side_slope, hr) -
-                                     pressure(width, side_slope, hl));
-    // Each cell's own pressure correction cancels in its left-minus-right update.
-    return {mass, advection + pressure_jump, advection - pressure_jump};
+    const T ul = wet_l ? wl.u : T(0);
+    const T ur = wet_r ? wr.u : T(0);
+    const T ql = ul * al;
+    const T qr = ur * ar;
+    const T cl = wet_l ? wave_speed(al, width, side_slope, hl) : T(0);
+    const T cr = wet_r ? wave_speed(ar, width, side_slope, hr) : T(0);
+
+    const T a_minus = (wet_l && wet_r) ? smaller(ul - cl, ur - cr) : (wet_l ? ul - cl : ur - cr);
+    const T a_plus  = (wet_l && wet_r) ? larger(ul + cl, ur + cr)  : (wet_l ? ul + cl : ur + cr);
+    const T sl = smaller(T(0), a_minus);
+    const T sr = larger(T(0), a_plus);
+    const T span = sr - sl;
+    if (!(span > T(0))) {
+        return {T(0), T(0), T(0)};
+    }
+    const T inv_span = T(1) / span;
+    const T sl_sr = sl * sr;
+    const T mass = (sr * ql - sl * qr + sl_sr * (ar - al)) * inv_span;
+    const T advection = (sr * ql * ul - sl * qr * ur + sl_sr * (qr - ql)) * inv_span;
+    const T dp = pressure(width, side_slope, hr) - pressure(width, side_slope, hl);
+    // Subtract each side's hydrostatic pressure in factored form so lake-at-rest cancels to exact zero:
+    // F_Q^HLL - P_L = advection - (sl / (sr - sl)) * (P_R - P_L)
+    // F_Q^HLL - P_R = advection - (sr / (sr - sl)) * (P_R - P_L)
+    return {mass, advection - (sl * inv_span) * dp, advection - (sr * inv_span) * dp};
 }
 
 template<class T> inline T outward_sign(Port port) {
@@ -301,12 +320,22 @@ template<class T> struct UpdatedCell {
     T h;
 };
 
-template<class T> inline T manning_discharge(Cell<T> cell, T a, T q, T h, T dt) {
+template<class T> inline T manning_coeff(Cell<T> cell, T a, T h) {
     const T perimeter = cell.width + T(2) * h * sqrt(T(1) + cell.side_slope * cell.side_slope);
     const T radius = a / perimeter;
-    const T drag = gravity<T>() * cell.manning * cell.manning * fabs(q / a) /
-                   (radius * positive_cbrt(radius));
-    return q / (T(1) + dt * drag);
+    return gravity<T>() * cell.manning * cell.manning / (a * radius * positive_cbrt(radius));
+}
+
+// Exact sign-preserving root of Q + alpha * |Q| * Q = rhs for alpha >= 0.
+template<class T> inline T solve_quadratic_drag(T rhs, T alpha) {
+    if (rhs == T(0) || alpha <= T(0)) {
+        return rhs;
+    }
+    return (T(2) * rhs) / (T(1) + sqrt(T(1) + T(4) * alpha * fabs(rhs)));
+}
+
+template<class T> inline T manning_discharge(Cell<T> cell, T a, T q, T h, T dt) {
+    return solve_quadratic_drag(q, dt * manning_coeff(cell, a, h));
 }
 
 // The fused Metal update needs the new depth for both drag and the next CFL bound.
