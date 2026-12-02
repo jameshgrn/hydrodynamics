@@ -1,0 +1,101 @@
+# Agent Guide (`hydro`)
+
+Apple-silicon Metal + multicore CPU solver for unsteady 1D Saint-Venant open-channel flow on connected river networks.
+
+## Core Invariants & Units
+
+- **SI units everywhere**: length/elevation/stage/depth in `m`, area in `m²`, discharge in `m³/s`, velocity in `m/s`, time in `s`, Manning roughness $n$ in `s/m^(1/3)` (`g = 9.80665 m/s²`).
+- **Reach orientation**: each reach runs from `"left"` (index `0`, `distance_m = 0`) to `"right"` (index `count - 1`, `distance_m = length`). `discharge` is signed along the reach (**positive toward `"right"`**, negative on flow reversal).
+- **Open-port validity**: `stage` boundaries, `discharge` boundaries, and 3-way `junctions` use linearized outgoing characteristics and **require wet (`depth > 1e-5 m`) and subcritical (`Fr < 1`) adjacent states**. Interior cells support wetting and drying (`depth = 0`) and transcritical jumps; reflecting `"wall"` boundaries support dry/supercritical cells.
+- **Workflow rule for real rivers**: always run `net.warm_start()` (1D steady backwater GVF) and `net.inspect(duration=...)` before `net.solve(...)` unless exact initial conditions are already known.
+
+## Build & Selective Testing
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+
+# Fast targeted checks (do not run multi-minute accuracy sweeps routinely):
+ctest --test-dir build -L cpu --output-on-failure
+ctest --test-dir build -L metal --output-on-failure
+uv run pytest -q tests/test_python_api.py
+uv run ruff check python tests benchmarks
+uv run ty check python tests
+```
+
+## Python API (`python/hydro`)
+
+### 1. Fit bathymetry, warm-start, inspect, and solve
+
+```python
+import duckdb
+import hydro
+
+# Optional: fit surveyed (station_m, elevation_m) transect to trapezoid
+sec = hydro.fit_transect(stations_m, elevations_m, stage_range=(2.0, 12.0), manning=0.028)
+
+net = hydro.Network()
+net.add_reach("main", dx=250.0, bed=bed_z, width=sec.width_m, side_slope=sec.side_slope,
+              manning=sec.manning, initial_stage=bed_z + 2.0)
+net.add_series_boundary("main", "left", "discharge", times=[0.0, 86400.0], values=[800.0, 2400.0])
+net.add_pulse_boundary("main", "right", "stage", base=10.0)
+# Optional point or distributed lateral inflows (> 0) and diversions/losses (< 0):
+net.add_lateral_series("main", times=[0.0, 86400.0], values=[-120.0, -350.0], distance_m=3000.0, name="diversion")
+net.add_lateral_pulse("main", base=25.0, start_m=500.0, end_m=2500.0, name="runoff")
+net.add_gauge("mid", "main", distance_m=5000.0)
+
+net.warm_start()  # Computes steady GVF initial_area & initial_discharge in-place
+diags = net.inspect(duration=86400.0)
+assert not [d for d in diags if d.severity == "error"], diags
+
+res = net.solve(duration=86400.0, sample_interval=900.0, backend="auto", scheme="second")
+# backend="auto" (default) picks "cpu" below 640 cells (2nd-order) / 1,024 cells (1st-order) and "metal" above.
+
+# Zero-copy SQL query directly over Result via Arrow PyCapsule:
+con = duckdb.connect()
+con.sql("SELECT gauge, MAX(stage_m) AS crest_m, MAX(froude) AS max_fr FROM res GROUP BY gauge").show()
+ds = res.to_xarray()  # or res.to_dataframe(), res.to_polars(), res.to_arrow()
+```
+
+### 2. Tabular / DuckDB / GeoPandas / Parquet Input (`Network.from_tables`)
+
+Pass dicts, Pandas/Polars/GeoPandas DataFrames, PyArrow tables, or DuckDB relations:
+- `cells` (required): `reach`, `dx`, `bed`, `width`, `initial_stage` (or `initial_area`), optional `cell_index`, `side_slope`, `manning`, `initial_discharge`.
+- Topology (pass **one**):
+  - `reaches`: `reach`, `from_node`, `to_node` (degree-3 shared nodes auto-wire 3-way junctions; degree-1 nodes are external ports).
+  - `junctions`: `reach_1`, `end_1`, `reach_2`, `end_2`, `reach_3`, `end_3`.
+- `boundaries`: `reach`, `end` (`"left"|"right"`), `kind` (`"wall"|"stage"|"discharge"`), optional `base`, `amplitude`, `start`, `duration`.
+- `boundary_series`: `reach`, `end`, `time_s`, `value`, optional `kind`.
+- `sources` (optional): `reach`, `base`, optional `name`, `distance_m` (point) or `start_m`/`end_m` (interval), `per_meter`, `amplitude`, `start`, `duration`.
+- `source_series` (optional): `reach`, `time_s`, `value`, optional `name`, `distance_m`, `start_m`, `end_m`, `per_meter`.
+- `gauges`: `name` (or `gauge`), `reach`, `distance_m`.
+
+Save/load self-contained Parquet+JSON bundles with `net.save("case_dir")` and `hydro.Network.load("case_dir")`.
+
+### 3. Single-Dispatch GPU Ensembles (`sweep_ensemble` / `solve_ensemble`)
+
+Pack hundreds of parameter realizations into one GPU launch to saturate Apple Silicon:
+
+```python
+params = {"run_id": ["low_n", "base", "high_n"], "manning_scale": [0.85, 1.0, 1.15]}
+ens = hydro.sweep_ensemble(net, params, duration=86400.0, sample_interval=900.0, backend="metal")
+# Query all runs at once in DuckDB:
+con.sql("SELECT run_id, gauge, MAX(stage_m) FROM ens GROUP BY run_id, gauge").show()
+```
+Supported `sweep_ensemble` parameter columns: `run_id`, `manning_scale`, `manning`, `manning:<reach>`, `bed_offset`, `bed_offset:<reach>`, `width_scale`, `width_scale:<reach>`, `inflow_scale`, `boundary_scale:<reach>:<end>`, `lateral_scale`, `source_scale:<name>`.
+
+## JSON CLI & MCP Server
+
+```sh
+# Machine-readable JSON CLI:
+uv run python -m hydro schema
+uv run python -m hydro inspect path/to/bundle --duration 86400
+uv run python -m hydro warm-start path/to/bundle
+uv run python -m hydro solve path/to/bundle --duration 86400 --sample-interval 900 \
+  --backend metal --scheme second --output out.parquet \
+  --sql "SELECT gauge, MAX(stage_m) AS peak_stage_m FROM res GROUP BY gauge"
+
+# Zero-dependency stdio MCP server (exposes hydro_schema, hydro_inspect,
+# hydro_warm_start, hydro_solve, hydro_fit_transect):
+uv run python -m hydro.mcp
+```

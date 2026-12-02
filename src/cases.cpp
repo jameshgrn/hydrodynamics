@@ -26,16 +26,6 @@ double unit_random(std::uint64_t& seed) {
     return static_cast<double>((bits ^ (bits >> 31)) >> 11) * 0x1p-53;
 }
 
-void set_cfl_lengths(Case& input) {
-    for (Index i = 0; i < input.cells.size(); ++i) {
-        const auto [left, right] = input.links[i];
-        auto& cell = input.cells[i];
-        cell.cfl_dx = cell.dx;
-        if (!(left & port_bit)) cell.cfl_dx = std::min(cell.cfl_dx, input.cells[left].dx);
-        if (!(right & port_bit)) cell.cfl_dx = std::min(cell.cfl_dx, input.cells[right].dx);
-    }
-}
-
 } // namespace
 
 Case make_network(Index cell_count, std::uint64_t seed, double duration) {
@@ -131,7 +121,7 @@ Case make_network(Index cell_count, std::uint64_t seed, double duration) {
     input.boundaries.push_back({reaches.front().outlet, stage_boundary, outlet_stage,
                                 rise, 0.05 * duration, 0.30 * duration});
 
-    set_cfl_lengths(input);
+    hydro::set_cfl_lengths(input);
 
     const Reach& root = reaches.front();
     const auto add_gauge = [&](Index cell) {
@@ -189,7 +179,7 @@ Case make_split_rejoin(Index cell_count, std::uint64_t seed, double duration) {
                                 endpoint(bypass_first, left_end)}});
     input.junctions.push_back({{endpoint(last, right_end), endpoint(bypass_last, right_end),
                                 endpoint(last + 1, left_end)}});
-    set_cfl_lengths(input);
+    hydro::set_cfl_lengths(input);
     input.gauges.insert(input.gauges.end() - 1, {first + branch_cells / 2, bypass_first + branch_cells / 2});
     return input;
 }

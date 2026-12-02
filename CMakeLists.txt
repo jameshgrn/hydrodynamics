@@ -18,7 +18,7 @@ add_custom_command(
             -o "${CMAKE_CURRENT_BINARY_DIR}/solver.air"
     COMMAND xcrun -sdk macosx metallib "${CMAKE_CURRENT_BINARY_DIR}/solver.air"
             -o "${HYDRO_METALLIB}"
-    DEPENDS src/solver.metal src/muscl.metal include/hydro/physics.hpp include/hydro/types.hpp
+    DEPENDS src/solver.metal src/muscl.metal include/hydro/muscl.hpp include/hydro/physics.hpp include/hydro/types.hpp
     BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/solver.air"
     VERBATIM
 )
@@ -33,10 +33,19 @@ add_library(hydro_runtime STATIC
 )
 target_include_directories(hydro_runtime PUBLIC include)
 target_compile_features(hydro_runtime PUBLIC cxx_std_20)
-set_target_properties(hydro_runtime PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
+set_target_properties(hydro_runtime PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    OBJCXX_STANDARD 20
+    OBJCXX_STANDARD_REQUIRED YES)
 target_compile_options(hydro_runtime PRIVATE -Wall -Wextra -Wpedantic
     $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
 target_link_libraries(hydro_runtime PRIVATE Threads::Threads "-framework Metal" "-framework Foundation")
+
+add_library(hydro_c SHARED src/c_api.cpp)
+target_compile_options(hydro_c PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_definitions(hydro_c PRIVATE HYDRO_DEFAULT_METALLIB="${HYDRO_METALLIB}")
+target_link_libraries(hydro_c PRIVATE hydro_runtime)
+add_dependencies(hydro_c hydro_shaders)
 
 add_executable(hydro src/main.cpp tests/verification.cpp)
 target_compile_options(hydro PRIVATE -Wall -Wextra -Wpedantic)
@@ -50,7 +59,7 @@ target_link_libraries(hydro_observed PRIVATE hydro_runtime)
 add_dependencies(hydro_observed hydro_shaders)
 
 set(reference_sources benchmarks/accuracy/race.cpp src/cpu.cpp src/model.cpp
-    include/hydro/model.hpp include/hydro/physics.hpp include/hydro/types.hpp)
+    include/hydro/model.hpp include/hydro/muscl.hpp include/hydro/physics.hpp include/hydro/types.hpp)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${reference_sources})
 set(reference_fingerprint "${CMAKE_CXX_COMPILER_VERSION}/${CMAKE_SYSTEM_PROCESSOR}/${CMAKE_BUILD_TYPE}")
 foreach(source IN LISTS reference_sources)
@@ -68,5 +77,12 @@ add_dependencies(hydro_accuracy hydro_shaders)
 
 enable_testing()
 add_test(NAME hydro_verification COMMAND hydro verify)
+add_test(NAME hydro_cpu_verification COMMAND hydro verify --backend cpu)
 add_test(NAME hydro_second_order_verification COMMAND hydro verify --scheme second)
+add_test(NAME hydro_cpu_second_order_verification COMMAND hydro verify --backend cpu --scheme second)
 add_test(NAME hydro_order_convergence COMMAND hydro_accuracy convergence "${HYDRO_METALLIB}")
+add_test(NAME hydro_cpu_order_convergence COMMAND hydro_accuracy convergence --cpu)
+set_tests_properties(hydro_cpu_verification hydro_cpu_second_order_verification hydro_cpu_order_convergence
+    PROPERTIES LABELS "cpu")
+set_tests_properties(hydro_verification hydro_second_order_verification hydro_order_convergence
+    PROPERTIES LABELS "metal")

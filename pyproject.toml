@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hydrodynamics-benchmarks"
+version = "0.1.0"
+description = "Benchmark and preprocessing scripts for the 1D Saint-Venant river network solver"
+requires-python = ">=3.10"
+dependencies = [
+    "matplotlib",
+    "numpy",
+    "pandas",
+    "pyproj",
+    "rasterio",
+    "requests",
+    "scipy",
+    "shapely",
+]
+
+[project.optional-dependencies]
+tabular = [
+    "duckdb",
+    "geopandas",
+    "pandas",
+    "polars",
+    "pyarrow",
+    "xarray",
+]
+
+[project.scripts]
+hydro-py = "hydro.cli:main"
+hydro-mcp = "hydro.mcp:serve_stdio"
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "ruff",
+    "ty",
+]
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "W", "UP"]
+
+[tool.pytest.ini_options]
+pythonpath = ["python"]
+testpaths = ["tests"]
+addopts = "-q"
+markers = ["metal: tests requiring an Apple Metal GPU device"]

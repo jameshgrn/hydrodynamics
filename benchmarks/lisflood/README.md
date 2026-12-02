@@ -40,9 +40,9 @@ xcrun clang++ -std=c++20 -O3 -fobjc-arc -I include \
 Run both modes serially. The script uses one OpenMP thread for LISFLOOD-FP on this small grid and alternates solver order across the five repetitions.
 
 ```sh
-python3 benchmarks/lisflood/compare.py --lisflood "$release/build/lisflood" \
+uv run python benchmarks/lisflood/compare.py --lisflood "$release/build/lisflood" \
   --hydro "$external/hydro_ritter" --metallib build/hydro.metallib --out "$external/fixed"
-python3 benchmarks/lisflood/compare.py --lisflood "$release/build/lisflood" \
+uv run python benchmarks/lisflood/compare.py --lisflood "$release/build/lisflood" \
   --hydro "$external/hydro_ritter" --metallib build/hydro.metallib --out "$external/adaptive" --adaptive
 ```
 

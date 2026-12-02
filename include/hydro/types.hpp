@@ -29,7 +29,7 @@ struct Cell {
     T side_slope;
     T dx;
     T manning;
-    T cfl_dx; // Minimum length of this cell and its same-reach neighbors.
+    T cfl_dx; // Minimum length of this cell and its adjacent cells, including across junctions.
 };
 
 template<class T>
@@ -68,6 +68,25 @@ template<class T>
 struct BoundarySample {
     T time;
     T value; // Elevation in metres or discharge in cubic metres per second.
+};
+
+template<class T>
+struct LateralSource {
+    Index cell;
+    Index reserved = 0;
+    T base = T(0);
+    T amplitude = T(0);
+    T start = T(0);
+    T duration = T(0);
+    T scale = T(1);
+    Index first_sample = 0;
+    Index sample_count = 0;
+};
+
+struct SourceSpan {
+    Index first;
+    Index count;
+    Index volume_slot;
 };
 
 template<class T>

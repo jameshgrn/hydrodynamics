@@ -13,23 +13,30 @@ The steady switch occurs at 26,964 m³/s, the discharge for which the Manning no
 
 | Cell length | Cells | M1 max depth error | M2 max depth error | Volume residual as share of gross boundary volume |
 | --- | ---: | ---: | ---: | ---: |
-| 1,000 m | 700 | 0.18 mm | 1.07 cm | 0.024% |
-| 500 m | 1,400 | 0.08 mm | 1.89 cm | 0.044% |
+| 1,000 m | 700 | 0.78 mm | 1.45 mm | 3.16 × 10⁻⁹ |
+| 500 m | 1,400 | 0.37 mm | 0.40 mm | 2.43 × 10⁻⁹ |
 
-The switch and lag are consistent across the two grids. The finer grid has a larger high-flow depth error and volume residual. The table reports the errors against the independent steady reference at the cell centers. The 500 m run took 21.5 s wall time on an M3 Max, including writing the sampled profiles.
+The switch and lag are consistent across the two grids, and Kahan-compensated wetted-area updates give clean spatial refinement below half a millimetre on the 500 m grid. The table reports the errors against the independent steady reference at the cell centers. Running directly in memory through `hydro.Network` (`uv run python benchmarks/backwater/transition.py run --cells 1400`) took 12.6 s wall time on an M3 Max, including steady-reference integration and scoring.
 
 ## Reproduce
 
-Build `hydro_observed` and `hydro.metallib` with the main CMake build. The scripts use Python with NumPy, SciPy, and Matplotlib. FFmpeg is used for the optional video.
+Build `libhydro_c.dylib`, `hydro_observed`, and `hydro.metallib` with the main CMake build. The scripts use Python with NumPy, SciPy, and Matplotlib. FFmpeg is used for the optional video.
+
+```sh
+uv run python benchmarks/backwater/transition.py run --cells 700
+uv run python benchmarks/backwater/transition.py run --cells 1400
+```
+
+To write the full 3-hour profile CSVs for plotting and video rendering:
 
 ```sh
 for count in 700 1400; do
   out="bench-results/backwater/cells-$count"
-  python3 benchmarks/backwater/transition.py prepare "$out" --cells "$count"
+  uv run python benchmarks/backwater/transition.py prepare "$out" --cells "$count"
   build/hydro_observed "$out/case.txt" build/hydro.metallib "$out/hydrographs.csv" second
-  python3 benchmarks/backwater/transition.py score "$out"
+  uv run python benchmarks/backwater/transition.py score "$out"
 done
-python3 benchmarks/backwater/render.py bench-results/backwater/cells-1400 --video
+uv run python benchmarks/backwater/render.py bench-results/backwater/cells-1400 --video
 ```
 
 `profiles.png` and `profiles.pdf` show the two settled profiles and the independent reference. `coastal_switch.mp4` shows the bed, water surface, normal-flow elevation at the local discharge, and fixed coastal stage on one axis. The video pauses at the sample closest to the near-mouth threshold crossing. Its lower panel tracks the upstream and near-mouth discharges through the ramp.

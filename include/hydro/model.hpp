@@ -17,6 +17,7 @@ struct Case {
     std::vector<Boundary<double>> boundaries;
     std::vector<Index> gauges;
     std::vector<BoundarySample<double>> boundary_samples;
+    std::vector<LateralSource<double>> sources;
 };
 
 struct Options {
@@ -25,7 +26,7 @@ struct Options {
     double max_step = 180.0;
     double cfl = 0.45;
     unsigned cpu_threads = 0;
-    unsigned batch_steps = 64;
+    unsigned batch_steps = 0;
 };
 
 struct Sample {
@@ -44,18 +45,20 @@ struct Result {
 };
 
 // Run only validated cases. Both implementations clip steps at output times.
+void set_cfl_lengths(Case& input);
 void validate(const Case& input, const Options& options);
+std::string describe_flux_failure(const Case& input, const std::vector<State<double>>& state, double time);
 std::vector<double> sample_times(const Options& options);
-Result solve_cpu(const Case& input, const Options& options);
-Result solve_cpu_fp32(const Case& input, const Options& options);
-enum class MetalScheme { first_order, second_order };
+enum class Scheme { first_order, second_order };
+Result solve_cpu(const Case& input, const Options& options, Scheme scheme = Scheme::first_order);
+Result solve_cpu_fp32(const Case& input, const Options& options, Scheme scheme = Scheme::first_order);
 Result solve_metal(const Case& input, const Options& options,
                    const std::filesystem::path& metallib,
-                   MetalScheme scheme = MetalScheme::first_order);
+                   Scheme scheme = Scheme::first_order);
 
 Case make_network(Index cell_count, std::uint64_t seed, double duration);
 Case make_split_rejoin(Index cell_count, std::uint64_t seed, double duration);
 void verify(const std::filesystem::path& metallib, bool use_metal);
-void verify_second_order(const std::filesystem::path& metallib);
+void verify_second_order(const std::filesystem::path& metallib, bool use_metal);
 
 } // namespace hydro

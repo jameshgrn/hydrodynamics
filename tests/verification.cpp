@@ -158,12 +158,6 @@ Case refine(const Case& coarse) {
             const Index new_left = j != 0 ? index - 1 : ((left & port_bit) ? left : left * factor + factor - 1);
             const Index new_right = j + 1 != factor ? index + 1 : ((right & port_bit) ? right : right * factor);
             cell.cfl_dx = cell.dx;
-            if (j == 0 && !(left & port_bit)) {
-                cell.cfl_dx = std::min(cell.cfl_dx, coarse.cells[left].dx / factor);
-            }
-            if (j + 1 == factor && !(right & port_bit)) {
-                cell.cfl_dx = std::min(cell.cfl_dx, coarse.cells[right].dx / factor);
-            }
             fine.cells.push_back(cell);
             fine.initial.push_back(coarse.initial[i]);
             fine.links.push_back({new_left, new_right});
@@ -178,6 +172,7 @@ Case refine(const Case& coarse) {
     for (Index i : coarse.gauges) {
         fine.gauges.push_back(i * factor + factor / 2);
     }
+    set_cfl_lengths(fine);
     return fine;
 }
 
@@ -321,9 +316,385 @@ void check_split(const Case& input, const Result& result, bool gpu) {
     require(budget < (gpu ? 2e-5 : 1e-12), "split/rejoin water balance");
 }
 
+void check_validation_and_port_errors(const std::filesystem::path& metallib, bool use_metal) {
+    Options opts;
+    opts.duration = 60.0;
+    opts.sample_interval = 30.0;
+    opts.cpu_threads = 1;
+
+    Case junction_case;
+    junction_case.cells = {
+        {0.0, 10.0, 0.0, 100.0, 0.03, 100.0},
+        {0.0, 10.0, 0.0, 100.0, 0.03, 100.0},
+        {0.0, 10.0, 0.0, 25.0, 0.03, 25.0},
+    };
+    junction_case.initial = {{20.0, 0.0}, {20.0, 0.0}, {20.0, 0.0}};
+    junction_case.links = {
+        {port_bit | 0, port_bit | 1},
+        {port_bit | 2, port_bit | 3},
+        {port_bit | 4, port_bit | 5},
+    };
+    junction_case.ports = {
+        {0, left_end}, {0, right_end},
+        {1, left_end}, {1, right_end},
+        {2, left_end}, {2, right_end},
+    };
+    junction_case.junctions = {{{1, 3, 4}}};
+    junction_case.boundaries = {
+        {0, wall_boundary, 0.0, 0.0, 0.0, 0.0},
+        {2, wall_boundary, 0.0, 0.0, 0.0, 0.0},
+        {5, wall_boundary, 0.0, 0.0, 0.0, 0.0},
+    };
+
+    bool rejected = false;
+    try {
+        validate(junction_case, opts);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "validate rejects unpropagated cross-junction cfl_dx");
+    set_cfl_lengths(junction_case);
+    require(junction_case.cells[0].cfl_dx == 25.0 && junction_case.cells[1].cfl_dx == 25.0 &&
+            junction_case.cells[2].cfl_dx == 25.0, "cross-junction cfl_dx minimum");
+    validate(junction_case, opts);
+
+    const auto expect_port_error = [&](const Case& input, std::string_view label) {
+        validate(input, opts);
+        bool threw_cpu = false;
+        try {
+            solve_cpu(input, opts);
+        } catch (const std::runtime_error& error) {
+            threw_cpu = std::string_view(error.what()).find("boundary or junction flux") !=
+                        std::string_view::npos;
+        }
+        require(threw_cpu, label);
+        if (use_metal) {
+            bool threw_metal = false;
+            try {
+                solve_metal(input, opts, metallib);
+            } catch (const std::runtime_error& error) {
+                threw_metal = std::string_view(error.what()).find("boundary or junction flux") !=
+                              std::string_view::npos;
+            }
+            require(threw_metal, label);
+        }
+    };
+
+    Case dry_stage = closed_reach(4, 50.0);
+    dry_stage.initial = {{0.0, 0.0}, {2.0, 0.0}, {2.0, 0.0}, {2.0, 0.0}};
+    dry_stage.boundaries[0] = {0, stage_boundary, 2.0, 0.0, 0.0, 0.0};
+    expect_port_error(dry_stage, "dry stage boundary port error");
+
+    Case dry_discharge = closed_reach(4, 50.0);
+    dry_discharge.initial = {{0.0, 0.0}, {2.0, 0.0}, {2.0, 0.0}, {2.0, 0.0}};
+    dry_discharge.boundaries[0] = {0, discharge_boundary, 1.0, 0.0, 0.0, 0.0};
+    expect_port_error(dry_discharge, "dry discharge boundary port error");
+
+    Case all_dry_stage = closed_reach(4, 50.0);
+    all_dry_stage.boundaries[0] = {0, stage_boundary, 1.0, 0.0, 0.0, 0.0};
+    expect_port_error(all_dry_stage, "all-dry boundary cannot swallow bad open-port flux");
+
+    Case super_stage = closed_reach(4, 50.0);
+    super_stage.initial.assign(4, {1.0, 5.0});
+    super_stage.boundaries[0] = {0, stage_boundary, 1.0, 0.0, 0.0, 0.0};
+    expect_port_error(super_stage, "supercritical stage boundary port error");
+
+    Case super_discharge = closed_reach(4, 50.0);
+    super_discharge.initial.assign(4, {1.0, 5.0});
+    super_discharge.boundaries[0] = {0, discharge_boundary, 5.0, 0.0, 0.0, 0.0};
+    expect_port_error(super_discharge, "supercritical discharge boundary port error");
+
+    Case dry_junction = junction_case;
+    dry_junction.initial[0] = {0.0, 0.0};
+    expect_port_error(dry_junction, "dry junction port error");
+
+    const auto expect_invalid_case = [&](const Case& bad, std::string_view label) {
+        bool threw = false;
+        try {
+            validate(bad, opts);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw, label);
+    };
+
+    Case bad_src_cell = closed_reach(4, 50.0);
+    bad_src_cell.sources = {{4, 0, 1.0, 0.0, 0.0, 0.0, 1.0, 0, 0}};
+    expect_invalid_case(bad_src_cell, "validate rejects out-of-range lateral source cell");
+
+    Case bad_src_pulse = closed_reach(4, 50.0);
+    bad_src_pulse.sources = {{0, 0, 0.0, 1.0, 0.0, 0.0, 1.0, 0, 0}};
+    expect_invalid_case(bad_src_pulse, "validate rejects lateral pulse with zero duration");
+
+    Case bad_src_series = closed_reach(4, 50.0);
+    bad_src_series.boundary_samples = {{0.0, 1.0}, {30.0, 2.0}};
+    bad_src_series.sources = {{0, 0, 0.0, 0.0, 0.0, 0.0, 1.0, 0, 2}};
+    expect_invalid_case(bad_src_series, "validate rejects lateral series not covering duration");
+}
+
+void check_lateral_sources(const std::filesystem::path& metallib, bool use_metal, Scheme scheme) {
+    Options opts;
+    opts.duration = 600.0;
+    opts.sample_interval = 60.0;
+    opts.max_step = 2.0;
+    opts.cpu_threads = 1;
+
+    Case lat_case = closed_reach(64, 50.0);
+    for (auto& cell : lat_case.cells) {
+        cell.width = 10.0;
+        cell.side_slope = 0.5;
+        cell.manning = 0.03;
+    }
+    for (auto& state : lat_case.initial) {
+        state.area = 25.0;
+    }
+    lat_case.boundary_samples = {{0.0, 0.0}, {120.0, 8.0}, {360.0, 4.0}, {600.0, 0.0}};
+    lat_case.sources = {
+        {10, 0, 0.0, 0.0, 0.0, 0.0, 1.5, 0, 4},
+        {10, 0, 0.5, 3.0, 60.0, 300.0, 1.0, 0, 0},
+        {20, 0, -0.5, -2.0, 90.0, 360.0, 1.0, 0, 0},
+    };
+    validate(lat_case, opts);
+
+    const Result cpu = solve_cpu(lat_case, opts, scheme);
+    const Result cpu_fp32 = solve_cpu_fp32(lat_case, opts, scheme);
+    const double cpu_budget = mass_error(lat_case, cpu);
+    const double fp32_budget = mass_error(lat_case, cpu_fp32);
+    std::cout << "FP64 " << (scheme == Scheme::second_order ? "second-order" : "first-order")
+              << " lateral inflow/diversion water balance " << cpu_budget << '\n';
+    require(cpu_budget < 1e-12, "FP64 lateral inflow/diversion water balance");
+    require(fp32_budget < 1e-5, "FP32 lateral inflow/diversion water balance");
+    require(cpu.gross_boundary_volume > std::abs(cpu.boundary_volume),
+            "lateral gross volume exceeds net volume with inflow and diversion");
+    if (use_metal) {
+        const Result gpu = solve_metal(lat_case, opts, metallib, scheme);
+        const double gpu_budget = mass_error(lat_case, gpu);
+        std::cout << "Metal " << (scheme == Scheme::second_order ? "second-order" : "first-order")
+                  << " lateral inflow/diversion water balance " << gpu_budget << '\n';
+        require(gpu_budget < 1e-5, "Metal lateral inflow/diversion water balance");
+        require(std::abs(gpu.boundary_volume - cpu.boundary_volume)
+                    / std::max(1.0, std::abs(cpu.boundary_volume)) < 1e-4,
+                "Metal FP64 lateral volume agreement");
+        compare_final_states(lat_case, gpu, cpu);
+    }
+
+    Case tank = closed_reach(20, 25.0);
+    for (auto& cell : tank.cells) {
+        cell.width = 10.0;
+        cell.manning = 0.03;
+    }
+    for (auto& state : tank.initial) {
+        state.area = 5.0;
+    }
+    for (Index i = 0; i < 20; ++i) {
+        tank.sources.push_back({i, 0, -5.0, 0.0, 0.0, 120.0, 1.0, 0, 0});
+    }
+    Options drain_opts;
+    drain_opts.duration = 120.0;
+    drain_opts.sample_interval = 30.0;
+    drain_opts.max_step = 2.0;
+    drain_opts.cpu_threads = 1;
+    validate(tank, drain_opts);
+
+    const auto check_tank_dry = [&](const Result& res, bool fp32) {
+        const double budget = mass_error(tank, res);
+        for (const auto& st : res.final) {
+            if (scheme == Scheme::first_order) {
+                require(st.area == 0.0 && st.discharge == 0.0, "drained tank cell reaches exact zero");
+            } else {
+                require(st.area >= 0.0 && st.area < 1e-8 && st.discharge == 0.0,
+                        "second-order drained tank cell decays below dry film");
+            }
+        }
+        require(std::abs(res.boundary_volume - (-2500.0)) < (fp32 ? 1e-2 : 1e-6),
+                "drained tank realized lateral sink volume");
+        require(budget < (fp32 ? 1e-5 : 1e-12), "drained tank water balance");
+    };
+    check_tank_dry(solve_cpu(tank, drain_opts, scheme), false);
+    check_tank_dry(solve_cpu_fp32(tank, drain_opts, scheme), true);
+    if (use_metal) {
+        check_tank_dry(solve_metal(tank, drain_opts, metallib, scheme), true);
+    }
+
+    Case partial_tank = closed_reach(20, 25.0);
+    for (auto& cell : partial_tank.cells) {
+        cell.width = 10.0;
+        cell.manning = 0.03;
+    }
+    for (auto& state : partial_tank.initial) {
+        state.area = 10.0;
+    }
+    for (Index i : {8u, 9u, 10u}) {
+        partial_tank.sources.push_back({i, 0, -40.0, 0.0, 0.0, 120.0, 1.0, 0, 0});
+    }
+    validate(partial_tank, drain_opts);
+    require(mass_error(partial_tank, solve_cpu(partial_tank, drain_opts, scheme)) < 1e-12,
+            "FP64 localized strong sink water balance");
+    require(mass_error(partial_tank, solve_cpu_fp32(partial_tank, drain_opts, scheme)) < 1e-5,
+            "FP32 localized strong sink water balance");
+    if (use_metal) {
+        require(mass_error(partial_tank, solve_metal(partial_tank, drain_opts, metallib, scheme)) < 1e-5,
+                "Metal localized strong sink water balance");
+    }
+}
+
+void check_discordant_junction(const std::filesystem::path& metallib, bool use_metal) {
+    Case closed;
+    struct ReachSpec {
+        Index count;
+        double dx;
+        double bed;
+        double width;
+    };
+    const ReachSpec specs[3] = {
+        {24, 40.0, 0.6, 8.0},
+        {36, 25.0, 0.3, 14.0},
+        {30, 50.0, 0.0, 22.0},
+    };
+    constexpr double initial_stage = 2.5;
+    constexpr double side_slope = 0.5;
+    constexpr double manning = 0.03;
+
+    for (Index r = 0; r < 3; ++r) {
+        const auto& spec = specs[r];
+        const auto first = static_cast<Index>(closed.cells.size());
+        const auto left_port = static_cast<Index>(closed.ports.size());
+        closed.ports.push_back({first, left_end});
+        closed.ports.push_back({first + spec.count - 1, right_end});
+        const double h = initial_stage - spec.bed;
+        const double a = h * (spec.width + side_slope * h);
+        for (Index j = 0; j < spec.count; ++j) {
+            const Index cell = first + j;
+            closed.cells.push_back({spec.bed, spec.width, side_slope, spec.dx, manning, spec.dx});
+            closed.initial.push_back({a, 0.0});
+            closed.links.push_back({j == 0 ? port_bit | left_port : cell - 1,
+                                    j + 1 == spec.count ? port_bit | (left_port + 1) : cell + 1});
+        }
+        closed.gauges.push_back(first + spec.count / 2);
+    }
+    closed.junctions.push_back({{1, 3, 4}});
+    closed.boundaries = {
+        {0, wall_boundary, 0.0, 0.0, 0.0, 0.0},
+        {2, wall_boundary, 0.0, 0.0, 0.0, 0.0},
+        {5, wall_boundary, 0.0, 0.0, 0.0, 0.0},
+    };
+    set_cfl_lengths(closed);
+    require(closed.cells[23].cfl_dx == 25.0 && closed.cells[59].cfl_dx == 25.0 &&
+            closed.cells[60].cfl_dx == 25.0, "discordant junction cross-reach cfl_dx");
+
+    Options opts;
+    opts.duration = 600.0;
+    opts.sample_interval = 120.0;
+    opts.cpu_threads = 1;
+    validate(closed, opts);
+
+    auto check_still = [&](const Result& result, bool gpu) {
+        double stage_drift = 0.0;
+        for (std::size_t i = 0; i < closed.cells.size(); ++i) {
+            stage_drift = std::max(stage_drift, std::abs(stage(closed.cells[i], result.final[i]) - initial_stage));
+        }
+        const double budget = mass_error(closed, result);
+        std::cout << (gpu ? "Metal" : "FP64") << " discordant junction still-water drift "
+                  << stage_drift << " m, water balance " << budget << '\n';
+        require(stage_drift < (gpu ? 2e-5 : 1e-12), "discordant junction lake at rest stage");
+        require(budget < (gpu ? 1e-6 : 1e-12), "discordant junction lake at rest water balance");
+    };
+
+    check_still(solve_cpu(closed, opts), false);
+    if (use_metal) {
+        check_still(solve_metal(closed, opts, metallib), true);
+    }
+
+    Case forced = closed;
+    forced.boundaries = {
+        {0, discharge_boundary, 0.0, 8.0, 60.0, 300.0},
+        {2, discharge_boundary, 0.0, 12.0, 120.0, 360.0},
+        {5, stage_boundary, initial_stage, 0.4, 30.0, 420.0},
+    };
+    validate(forced, opts);
+
+    auto check_forced = [&](const Result& result, bool gpu) {
+        const double budget = mass_error(forced, result);
+        std::cout << (gpu ? "Metal" : "FP64") << " discordant junction forced water balance "
+                  << budget << '\n';
+        require(result.gross_boundary_volume > 0.0, "discordant junction nonzero boundary exchange");
+        require(budget < (gpu ? 2e-5 : 1e-12), "discordant junction forced water balance");
+    };
+
+    check_forced(solve_cpu(forced, opts), false);
+    if (use_metal) {
+        check_forced(solve_metal(forced, opts, metallib), true);
+    }
+}
+
+void check_steady_manning(const std::filesystem::path& metallib, bool use_metal, Scheme scheme) {
+    constexpr Index count = 50;
+    constexpr double dx = 25.0;
+    constexpr double width = 12.0;
+    constexpr double side_slope = 0.5;
+    constexpr double manning = 0.030;
+    constexpr double slope = 5e-4;
+    constexpr double normal_depth = 2.0;
+
+    const double a0 = normal_depth * (width + side_slope * normal_depth);
+    const double perimeter = width + 2.0 * normal_depth * std::sqrt(1.0 + side_slope * side_slope);
+    const double q0 = a0 * std::pow(a0 / perimeter, 2.0 / 3.0) * std::sqrt(slope) / manning;
+
+    Case input;
+    input.cells.reserve(count);
+    input.initial.reserve(count);
+    input.links.reserve(count);
+    for (Index i = 0; i < count; ++i) {
+        const double bed = slope * (count - (static_cast<double>(i) + 0.5)) * dx;
+        input.cells.push_back({bed, width, side_slope, dx, manning, dx});
+        input.initial.push_back({a0, q0});
+        input.links.push_back({i == 0 ? port_bit : i - 1,
+                               i + 1 == count ? port_bit | 1 : i + 1});
+    }
+    input.ports = {{0, left_end}, {count - 1, right_end}};
+    input.boundaries = {
+        {0, discharge_boundary, q0, 0.0, 0.0, 0.0},
+        {1, stage_boundary, normal_depth, 0.0, 0.0, 0.0},
+    };
+    input.gauges = {count / 2};
+
+    Options opts;
+    opts.duration = 600.0;
+    opts.sample_interval = 120.0;
+    opts.cpu_threads = 1;
+    validate(input, opts);
+
+    const auto check = [&](const Result& result, bool gpu) {
+        const double budget = mass_error(input, result);
+        double depth_error = 0.0;
+        double q_error = 0.0;
+        for (std::size_t i = 0; i < input.cells.size(); ++i) {
+            const double h = stage(input.cells[i], result.final[i]) - input.cells[i].bed;
+            depth_error = std::max(depth_error, std::abs(h - normal_depth));
+            q_error = std::max(q_error, std::abs(result.final[i].discharge - q0));
+        }
+        std::cout << (gpu ? "Metal" : "FP64") << ' '
+                  << (scheme == Scheme::second_order ? "second-order" : "first-order")
+                  << " steady Manning max depth drift " << depth_error
+                  << " m, max |dQ| " << q_error << " m3/s, water balance " << budget << '\n';
+        require(budget < (gpu ? 2e-5 : 1e-12), "steady Manning water balance");
+        require(depth_error < (scheme == Scheme::second_order ? 0.002 : 0.015),
+                "steady Manning depth preservation");
+    };
+
+    check(solve_cpu(input, opts, scheme), false);
+    if (use_metal) {
+        check(solve_metal(input, opts, metallib, scheme), true);
+    }
+}
+
 } // namespace
 
 void verify(const std::filesystem::path& metallib, bool use_metal) {
+    check_validation_and_port_errors(metallib, use_metal);
+    check_discordant_junction(metallib, use_metal);
+    check_steady_manning(metallib, use_metal, Scheme::first_order);
+    check_lateral_sources(metallib, use_metal, Scheme::first_order);
     Options options;
     options.cpu_threads = 1;
     const Case inflow = sampled_inflow();
@@ -412,22 +783,26 @@ void verify(const std::filesystem::path& metallib, bool use_metal) {
     }
 }
 
-void verify_second_order(const std::filesystem::path& metallib) {
+void verify_second_order(const std::filesystem::path& metallib, bool use_metal) {
     Options options;
     options.duration = 1'200.0;
     options.sample_interval = 120.0;
-    const auto run = [&](const Case& input) {
-        validate(input, options);
-        return solve_metal(input, options, metallib, MetalScheme::second_order);
-    };
     const Case lake = lake_at_rest();
-    check_lake(lake, run(lake), true);
+    validate(lake, options);
+    check_lake(lake, solve_cpu(lake, options, Scheme::second_order), false);
+    if (use_metal) {
+        check_lake(lake, solve_metal(lake, options, metallib, Scheme::second_order), true);
+    }
 
     const Case inflow = sampled_inflow();
     options.duration = 600.0;
     options.sample_interval = 30.0;
     options.max_step = 1.0;
-    check_sampled_inflow(inflow, run(inflow), true);
+    validate(inflow, options);
+    check_sampled_inflow(inflow, solve_cpu(inflow, options, Scheme::second_order), false);
+    if (use_metal) {
+        check_sampled_inflow(inflow, solve_metal(inflow, options, metallib, Scheme::second_order), true);
+    }
 
     Case dam = closed_reach(4800, 1.0 / 12.0);
     for (std::size_t i = 0; i < dam.cells.size() / 2; ++i) {
@@ -436,39 +811,59 @@ void verify_second_order(const std::filesystem::path& metallib) {
     options.duration = 15.0;
     options.sample_interval = 5.0;
     options.max_step = Options{}.max_step;
-    check_ritter(dam, run(dam), options.duration, true);
+    validate(dam, options);
+    check_ritter(dam, solve_cpu(dam, options, Scheme::second_order), options.duration, false);
+    if (use_metal) {
+        check_ritter(dam, solve_metal(dam, options, metallib, Scheme::second_order), options.duration, true);
+    }
+
+    check_steady_manning(metallib, use_metal, Scheme::second_order);
+    check_lateral_sources(metallib, use_metal, Scheme::second_order);
 
     options.duration = 12.0 * 3600.0;
     options.sample_interval = 120.0;
     const Case loop = make_split_rejoin(480, 149, options.duration);
-    const Result forward = run(loop);
-    options.batch_steps = 17; // An odd batch also exercises both final state-buffer parities.
     const Case reversed = reverse_storage(loop);
-    Result backward = run(reversed);
-    check_split(reversed, backward, true);
-    double minimum_outlet_flow = 0.0;
-    for (std::size_t i = reversed.gauges.size() - 1; i < backward.samples.size();
-         i += reversed.gauges.size()) {
-        minimum_outlet_flow = std::min(minimum_outlet_flow, backward.samples[i].discharge);
-    }
-    require(minimum_outlet_flow < -0.10 * loop.initial[loop.gauges.back()].discharge,
-            "signed outlet flow reversal with a split and rejoin");
+    Options reversed_options = options;
+    reversed_options.batch_steps = 17; // An odd batch also exercises both final state-buffer parities.
+    validate(loop, options);
+    validate(reversed, reversed_options);
 
-    std::reverse(backward.final.begin(), backward.final.end());
-    require(forward.steps == backward.steps &&
-            forward.boundary_volume == backward.boundary_volume &&
-            forward.gross_boundary_volume == backward.gross_boundary_volume,
-            "second-order storage and batch invariance of clock and budget");
-    require(std::equal(forward.final.begin(), forward.final.end(), backward.final.begin(),
-                       backward.final.end(), [](const auto& a, const auto& b) {
-                           return a.area == b.area && a.discharge == b.discharge;
-                       }), "second-order storage invariance of final state");
-    require(std::equal(forward.samples.begin(), forward.samples.end(), backward.samples.begin(),
-                       backward.samples.end(), [](const auto& a, const auto& b) {
-                           return a.stage == b.stage && a.discharge == b.discharge;
-                       }), "second-order storage invariance of gauge outputs");
-    std::cout << "MUSCL split/rejoin storage and batch invariant, min outlet Q "
-              << minimum_outlet_flow << " m3/s\n";
+    const auto check_loop = [&](const Result& forward, Result backward, bool gpu) {
+        check_split(reversed, backward, gpu);
+        double minimum_outlet_flow = 0.0;
+        for (std::size_t i = reversed.gauges.size() - 1; i < backward.samples.size();
+             i += reversed.gauges.size()) {
+            minimum_outlet_flow = std::min(minimum_outlet_flow, backward.samples[i].discharge);
+        }
+        require(minimum_outlet_flow < -0.10 * loop.initial[loop.gauges.back()].discharge,
+                "signed outlet flow reversal with a split and rejoin");
+
+        std::reverse(backward.final.begin(), backward.final.end());
+        require(forward.steps == backward.steps &&
+                forward.boundary_volume == backward.boundary_volume &&
+                forward.gross_boundary_volume == backward.gross_boundary_volume,
+                "second-order storage and batch invariance of clock and budget");
+        require(std::equal(forward.final.begin(), forward.final.end(), backward.final.begin(),
+                           backward.final.end(), [](const auto& a, const auto& b) {
+                               return a.area == b.area && a.discharge == b.discharge;
+                           }), "second-order storage invariance of final state");
+        require(std::equal(forward.samples.begin(), forward.samples.end(), backward.samples.begin(),
+                           backward.samples.end(), [](const auto& a, const auto& b) {
+                               return a.stage == b.stage && a.discharge == b.discharge;
+                           }), "second-order storage invariance of gauge outputs");
+        std::cout << (gpu ? "Metal" : "FP64")
+                  << " MUSCL split/rejoin storage and batch invariant, min outlet Q "
+                  << minimum_outlet_flow << " m3/s\n";
+    };
+
+    const Result cpu_forward = solve_cpu(loop, options, Scheme::second_order);
+    check_loop(cpu_forward, solve_cpu(reversed, reversed_options, Scheme::second_order), false);
+    if (use_metal) {
+        const Result gpu_forward = solve_metal(loop, options, metallib, Scheme::second_order);
+        check_loop(gpu_forward, solve_metal(reversed, reversed_options, metallib, Scheme::second_order), true);
+        compare_final_states(loop, gpu_forward, cpu_forward);
+    }
 }
 
 } // namespace hydro
