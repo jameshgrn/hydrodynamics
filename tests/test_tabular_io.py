@@ -379,7 +379,7 @@ def test_from_tables_cell_index_sorting_and_validation_errors() -> None:
             junctions={"reach_1": [], "end_1": [], "reach_2": [], "end_2": [], "reach_3": [], "end_3": []},
         )
 
-    # Degree-2 node in reaches must fail naming the node.
+    # Consistent degree-2 node wires a serial link; opposing orientations fail naming the node.
     two_cells = {
         "reach": ["r1", "r1", "r2", "r2"],
         "dx": [20.0, 20.0, 20.0, 20.0],
@@ -387,14 +387,20 @@ def test_from_tables_cell_index_sorting_and_validation_errors() -> None:
         "width": [5.0, 5.0, 5.0, 5.0],
         "initial_stage": [1.0, 1.0, 1.0, 1.0],
     }
+    serial_net = hydro.Network.from_tables(
+        two_cells,
+        reaches={"reach": ["r1", "r2"], "from_node": ["n0", "n_mid"], "to_node": ["n_mid", "n2"]},
+        boundaries={"reach": ["r1", "r2"], "end": ["left", "right"], "kind": ["wall", "wall"]},
+    )
+    assert serial_net._serial_links == [("r1", "r2")]
     with pytest.raises(ValueError, match="n_mid.*degree 2"):
         hydro.Network.from_tables(
             two_cells,
-            reaches={"reach": ["r1", "r2"], "from_node": ["n0", "n_mid"], "to_node": ["n_mid", "n2"]},
-            boundaries={"reach": ["r1", "r2"], "end": ["left", "right"], "kind": ["wall", "wall"]},
+            reaches={"reach": ["r1", "r2"], "from_node": ["n0", "n2"], "to_node": ["n_mid", "n_mid"]},
+            boundaries={"reach": ["r1", "r2"], "end": ["left", "left"], "kind": ["wall", "wall"]},
         )
 
-    # Degree-4 node in reaches must fail naming the node.
+    # Mixed-orientation degree-4 node auto-splits; single-sided degree-4 node fails naming the node.
     four_cells = {
         "reach": ["r1", "r2", "r3", "r4"],
         "dx": [20.0, 20.0, 20.0, 20.0],
@@ -402,13 +408,27 @@ def test_from_tables_cell_index_sorting_and_validation_errors() -> None:
         "width": [5.0, 5.0, 5.0, 5.0],
         "initial_stage": [1.0, 1.0, 1.0, 1.0],
     }
+    hub_net = hydro.Network.from_tables(
+        four_cells,
+        reaches={
+            "reach": ["r1", "r2", "r3", "r4"],
+            "from_node": ["n1", "n2", "n_hub", "n_hub"],
+            "to_node": ["n_hub", "n_hub", "n3", "n4"],
+        },
+        boundaries={
+            "reach": ["r1", "r2", "r3", "r4"],
+            "end": ["left", "left", "right", "right"],
+            "kind": ["wall", "wall", "wall", "wall"],
+        },
+    )
+    assert len(hub_net._junctions) == 2
     with pytest.raises(ValueError, match="n_hub.*degree 4"):
         hydro.Network.from_tables(
             four_cells,
             reaches={
                 "reach": ["r1", "r2", "r3", "r4"],
-                "from_node": ["n1", "n2", "n_hub", "n_hub"],
-                "to_node": ["n_hub", "n_hub", "n3", "n4"],
+                "from_node": ["n1", "n2", "n3", "n4"],
+                "to_node": ["n_hub", "n_hub", "n_hub", "n_hub"],
             },
         )
 

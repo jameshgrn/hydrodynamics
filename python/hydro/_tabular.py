@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -170,6 +171,10 @@ def _arrow_table_to_columns(pa_table: pa.Table) -> dict[str, np.ndarray]:
             arr = chunked.cast(pa.float64()).to_numpy(zero_copy_only=False)
         elif pa.types.is_null(dtype):
             arr = np.array([None] * len(chunked), dtype=object)
+        elif pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+            py_vals = chunked.to_pylist()
+            arr = np.empty(len(py_vals), dtype=object)
+            arr[:] = py_vals
         elif (pa.types.is_integer(dtype) or pa.types.is_boolean(dtype)) and chunked.null_count > 0:
             arr = np.array(chunked.to_pylist(), dtype=object)
         else:
@@ -186,7 +191,11 @@ def _extract_columns(table: Any, label: str) -> dict[str, np.ndarray]:
         for key, value in table.items():
             if not isinstance(key, str):
                 raise TypeError(f"{label} column names must be str, got {type(key).__name__}")
-            arr = np.asarray(value)
+            if isinstance(value, (list, tuple)) and any(isinstance(v, (list, tuple, np.ndarray)) for v in value):
+                arr = np.empty(len(value), dtype=object)
+                arr[:] = list(value)
+            else:
+                arr = np.asarray(value)
             if arr.ndim != 1:
                 raise ValueError(f"{label} column {key!r} must be 1D, got shape {arr.shape}")
             lengths.add(len(arr))
@@ -353,8 +362,202 @@ def _as_int_array(arr: np.ndarray, col: str, label: str) -> np.ndarray:
     return out
 
 
-def _apply_reach_topology(net: Network, reaches: Any, known_reaches: set[str]) -> None:
+def _endpoint_cell_props(net: Network, reach: str, end: ReachEnd) -> tuple[float, float, float, float, float, float]:
+    r_idx = list(net._reaches).index(reach)
+    info = net._reaches[reach]
+    local_i = 0 if end == "left" else info.count - 1
+    c = net._cells[r_idx][local_i]
+    st = net._initial[r_idx][local_i]
+    dx = float(c["dx"])
+    bed = float(c["bed"])
+    width = float(c["width"])
+    side = float(c["side_slope"])
+    area = float(st["area"])
+    depth = 2.0 * area / (width + float(np.sqrt(width * width + 4.0 * side * area)))
+    stage = bed + depth
+    q = float(st["discharge"])
+    return dx, bed, width, side, stage, q
+
+
+def _wire_node_endpoints(net: Network, node: Any, endpoints: list[tuple[str, ReachEnd]]) -> None:
+    degree = len(endpoints)
+    if degree == 1:
+        return
+    if degree == 2:
+        (r1, e1), (r2, e2) = endpoints
+        if e1 == "right" and e2 == "left":
+            net.add_link(r1, r2)
+            return
+        if e1 == "left" and e2 == "right":
+            net.add_link(r2, r1)
+            return
+        raise ValueError(
+            f"node {node!r} has degree 2 with opposing reach orientations {endpoints!r}; "
+            "orient serial reaches consistently (upstream 'right' into downstream 'left')"
+        )
+    if degree == 3:
+        (r1, e1), (r2, e2), (r3, e3) = endpoints
+        net.add_junction(r1, e1, r2, e2, r3, e3)
+        return
+
+    rights = deque(r for r, e in endpoints if e == "right")
+    lefts = deque(r for r, e in endpoints if e == "left")
+    if not rights or not lefts:
+        raise ValueError(
+            f"node {node!r} has degree {degree} with all {endpoints[0][1]!r} reach ends; "
+            "junctions require both 'left' and 'right' reach ends"
+        )
+
+    coupler_dx = min(_endpoint_cell_props(net, r, e)[0] for r, e in endpoints)
+    safe_tag = "".join(ch if ch.isalnum() else "_" for ch in str(node)) or "hub"
+    coupler_idx = 0
+
+    def next_coupler_name() -> str:
+        nonlocal coupler_idx
+        while True:
+            cand = f"__junction_{safe_tag}_{coupler_idx}"
+            coupler_idx += 1
+            if cand not in net._reaches:
+                return cand
+
+    while len(rights) + len(lefts) > 3:
+        c_name = next_coupler_name()
+        if len(rights) >= len(lefts):
+            r_a = rights.popleft()
+            r_b = rights.popleft()
+            _, bed_a, w_a, side_a, stg_a, q_a = _endpoint_cell_props(net, r_a, "right")
+            _, bed_b, w_b, side_b, stg_b, q_b = _endpoint_cell_props(net, r_b, "right")
+            bed_c = min(bed_a, bed_b)
+            stg_c = max(bed_c, 0.5 * (stg_a + stg_b))
+            q_c = (q_a + q_b) if stg_c > bed_c else 0.0
+            net.add_reach(
+                c_name,
+                dx=coupler_dx,
+                bed=bed_c,
+                width=w_a + w_b,
+                side_slope=0.5 * (side_a + side_b),
+                manning=0.0,
+                initial_stage=stg_c,
+                initial_discharge=q_c,
+                cells=1,
+            )
+            net.add_junction(r_a, "right", r_b, "right", c_name, "left")
+            rights.append(c_name)
+        else:
+            l_a = lefts.popleft()
+            l_b = lefts.popleft()
+            _, bed_a, w_a, side_a, stg_a, q_a = _endpoint_cell_props(net, l_a, "left")
+            _, bed_b, w_b, side_b, stg_b, q_b = _endpoint_cell_props(net, l_b, "left")
+            bed_c = min(bed_a, bed_b)
+            stg_c = max(bed_c, 0.5 * (stg_a + stg_b))
+            q_c = (q_a + q_b) if stg_c > bed_c else 0.0
+            net.add_reach(
+                c_name,
+                dx=coupler_dx,
+                bed=bed_c,
+                width=w_a + w_b,
+                side_slope=0.5 * (side_a + side_b),
+                manning=0.0,
+                initial_stage=stg_c,
+                initial_discharge=q_c,
+                cells=1,
+            )
+            net.add_junction(c_name, "right", l_a, "left", l_b, "left")
+            lefts.append(c_name)
+
+    if len(rights) == 2:
+        net.add_junction(rights[0], "right", rights[1], "right", lefts[0], "left")
+    else:
+        net.add_junction(rights[0], "right", lefts[0], "left", lefts[1], "left")
+
+
+def _apply_pointer_topology(
+    net: Network,
+    cols: dict[str, np.ndarray],
+    ordered_reaches: list[str],
+    known_reaches: set[str],
+) -> None:
+    n_rows = _row_count(cols)
+    reach_names = _as_str_list(cols["reach"], "reach", "reaches")
+    raw_targets = cols["to_reach"].tolist()
+
+    seen_reaches: set[str] = set()
+    directed_edges: list[tuple[str, str]] = []
+    seen_edges: set[tuple[str, str]] = set()
+
+    for i in range(n_rows):
+        src = reach_names[i]
+        if src not in known_reaches:
+            raise ValueError(f"unknown reach {src!r} in reaches table")
+        seen_reaches.add(src)
+        raw_dst = raw_targets[i]
+        if _is_missing(raw_dst) or raw_dst == "":
+            continue
+        if isinstance(raw_dst, (list, tuple, np.ndarray)):
+            dst_items = list(raw_dst)
+        else:
+            dst_items = [raw_dst]
+
+        for item in dst_items:
+            if _is_missing(item) or item == "":
+                continue
+            if not isinstance(item, (str, np.str_)):
+                raise ValueError(f"reaches column 'to_reach' row {i} must contain str targets, got {item!r}")
+            dst = str(item)
+            if dst not in known_reaches:
+                raise ValueError(f"unknown to_reach {dst!r} for reach {src!r} in reaches table")
+            if dst == src:
+                raise ValueError(f"reach {src!r} has self-loop in reaches table")
+            edge = (src, dst)
+            if edge in seen_edges:
+                raise ValueError(f"duplicate directed reach edge {edge!r} in reaches table")
+            seen_edges.add(edge)
+            seen_reaches.add(dst)
+            directed_edges.append(edge)
+
+    missing_reaches = sorted(known_reaches - seen_reaches)
+    if missing_reaches:
+        raise ValueError(f"reaches missing from reaches table: {missing_reaches}")
+
+    all_endpoints: list[tuple[str, ReachEnd]] = []
+    for r in ordered_reaches:
+        all_endpoints.append((r, "left"))
+        all_endpoints.append((r, "right"))
+
+    parent: dict[tuple[str, ReachEnd], tuple[str, ReachEnd]] = {ep: ep for ep in all_endpoints}
+
+    def find(ep: tuple[str, ReachEnd]) -> tuple[str, ReachEnd]:
+        while parent[ep] != ep:
+            parent[ep] = parent[parent[ep]]
+            ep = parent[ep]
+        return ep
+
+    for src, dst in directed_edges:
+        ra = find((src, "right"))
+        rb = find((dst, "left"))
+        if ra != rb:
+            parent[rb] = ra
+
+    groups: dict[tuple[str, ReachEnd], list[tuple[str, ReachEnd]]] = {}
+    for ep in all_endpoints:
+        groups.setdefault(find(ep), []).append(ep)
+
+    for root, endpoints in groups.items():
+        _wire_node_endpoints(net, f"{root[0]}:{root[1]}", endpoints)
+
+
+def _apply_reach_topology(net: Network, reaches: Any, ordered_reaches: list[str]) -> None:
+    known_reaches = set(ordered_reaches)
     cols = _extract_columns(reaches, "reaches")
+    has_nodes = "from_node" in cols or "to_node" in cols
+    has_pointer = "to_reach" in cols
+    if has_nodes and has_pointer:
+        raise ValueError("reaches table must specify either ('from_node', 'to_node') or 'to_reach', not both")
+    if has_pointer:
+        _require_columns(cols, ("reach", "to_reach"), "reaches")
+        _apply_pointer_topology(net, cols, ordered_reaches, known_reaches)
+        return
+
     _require_columns(cols, ("reach", "from_node", "to_node"), "reaches")
     n_rows = _row_count(cols)
     reach_names = _as_str_list(cols["reach"], "reach", "reaches")
@@ -388,16 +591,17 @@ def _apply_reach_topology(net: Network, reaches: Any, known_reaches: set[str]) -
         raise ValueError(f"reaches missing from reaches table: {missing_reaches}")
 
     for node, endpoints in node_endpoints.items():
-        degree = len(endpoints)
-        if degree == 1:
-            continue
-        if degree == 3:
-            (r1, e1), (r2, e2), (r3, e3) = endpoints
-            net.add_junction(r1, e1, r2, e2, r3, e3)
-            continue
-        if degree == 2:
-            raise ValueError(f"node {node!r} has degree 2; merge serial reaches or connect 3 reaches at a junction")
-        raise ValueError(f"node {node!r} has degree {degree}; split 4+-way nodes into 3-way junctions")
+        _wire_node_endpoints(net, node, endpoints)
+
+
+def _apply_links(net: Network, links: Any) -> None:
+    cols = _extract_columns(links, "links")
+    _require_columns(cols, ("upstream_reach", "downstream_reach"), "links")
+    n_rows = _row_count(cols)
+    up = _as_str_list(cols["upstream_reach"], "upstream_reach", "links")
+    dn = _as_str_list(cols["downstream_reach"], "downstream_reach", "links")
+    for i in range(n_rows):
+        net.add_link(up[i], dn[i])
 
 
 def _apply_junctions(net: Network, junctions: Any) -> None:
@@ -667,6 +871,7 @@ def network_from_tables(
     *,
     reaches: Any = None,
     junctions: Any = None,
+    links: Any = None,
     boundaries: Any = None,
     boundary_series: Any = None,
     gauges: Any = None,
@@ -674,8 +879,8 @@ def network_from_tables(
     source_series: Any = None,
 ) -> Network:
     """Build a validated `Network` from tabular inputs (dicts, DataFrames, Arrow, DuckDB)."""
-    if reaches is not None and junctions is not None:
-        raise ValueError("specify either reaches (node topology) or junctions, not both")
+    if reaches is not None and (junctions is not None or links is not None):
+        raise ValueError("specify either reaches (node/pointer topology) or explicit junctions/links, not both")
 
     cell_cols = _extract_columns(cells, "cells")
     _require_columns(cell_cols, ("reach", "dx", "bed", "width"), "cells")
@@ -741,9 +946,12 @@ def network_from_tables(
         )
 
     if reaches is not None:
-        _apply_reach_topology(net, reaches, set(reach_rows))
-    elif junctions is not None:
-        _apply_junctions(net, junctions)
+        _apply_reach_topology(net, reaches, list(reach_rows))
+    else:
+        if junctions is not None:
+            _apply_junctions(net, junctions)
+        if links is not None:
+            _apply_links(net, links)
 
     _apply_boundaries(net, boundaries, boundary_series)
     _apply_sources(net, sources, source_series)
@@ -891,6 +1099,13 @@ def network_to_tables(network: Network) -> dict[str, pa.Table]:
         "boundary_series": boundary_series_table,
         "gauges": gauges_table,
     }
+    if network._serial_links:
+        out["links"] = pa.table(
+            {
+                "upstream_reach": pa.array([u for u, _ in network._serial_links], type=pa.string()),
+                "downstream_reach": pa.array([d for _, d in network._serial_links], type=pa.string()),
+            }
+        )
     if not network._lateral_sources:
         return out
 
