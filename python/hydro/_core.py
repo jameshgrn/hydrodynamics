@@ -33,13 +33,21 @@ BACKENDS: dict[str, int] = {
     "cpu": 1,
     "cpu-fp32": 2,
 }
+VALID_BACKENDS: tuple[str, ...] = ("auto", "metal", "cpu", "cpu-fp32")
+AUTO_METAL_MIN_CELLS: dict[str, int] = {
+    "first": 1024,
+    "second": 640,
+}
 SCHEMES: dict[str, int] = {
     "first": 0,
     "second": 1,
 }
 
-Backend = Literal["metal", "cpu", "cpu-fp32"]
+Backend = Literal["auto", "metal", "cpu", "cpu-fp32"]
+ConcreteBackend = Literal["metal", "cpu", "cpu-fp32"]
 Scheme = Literal["first", "second"]
+
+_METAL_DEVICE_UNAVAILABLE = False
 
 CELL_DTYPE = np.dtype(
     [
@@ -468,6 +476,33 @@ class Result:
         return result_to_xarray(self)
 
 
+def resolve_backend(
+    backend: Backend,
+    *,
+    cell_count: int,
+    scheme: Scheme = "second",
+    metallib: str | Path | None = None,
+) -> ConcreteBackend:
+    """Resolve `'auto'` to `'cpu'` below the scheme cell-count crossover and `'metal'` at or above it."""
+    if backend not in VALID_BACKENDS:
+        raise ValueError(f"unknown backend {backend!r}; expected one of {VALID_BACKENDS}")
+    if scheme not in SCHEMES:
+        raise ValueError(f"unknown scheme {scheme!r}; expected one of {tuple(SCHEMES)}")
+    if cell_count < 0:
+        raise ValueError(f"cell_count must be non-negative, got {cell_count}")
+    if backend == "metal":
+        return "metal"
+    if backend == "cpu":
+        return "cpu"
+    if backend == "cpu-fp32":
+        return "cpu-fp32"
+    if _METAL_DEVICE_UNAVAILABLE or cell_count < AUTO_METAL_MIN_CELLS[scheme]:
+        return "cpu"
+    if _resolve_metallib_path(metallib) is None:
+        return "cpu"
+    return "metal"
+
+
 def solve(
     case: Case,
     *,
@@ -475,17 +510,21 @@ def solve(
     sample_interval: float,
     max_step: float = 180.0,
     cfl: float = 0.45,
-    backend: Backend = "metal",
+    backend: Backend = "auto",
     scheme: Scheme = "first",
     cpu_threads: int = 0,
     batch_steps: int = 0,
     metallib: str | Path | None = None,
 ) -> Result:
     """Solve a prepared `Case` in memory via `libhydro_c`."""
-    if backend not in BACKENDS:
-        raise ValueError(f"unknown backend {backend!r}; expected one of {tuple(BACKENDS)}")
-    if scheme not in SCHEMES:
-        raise ValueError(f"unknown scheme {scheme!r}; expected one of {tuple(SCHEMES)}")
+    global _METAL_DEVICE_UNAVAILABLE
+    cell_count = len(case.cells)
+    effective_backend = resolve_backend(
+        backend,
+        cell_count=cell_count,
+        scheme=scheme,
+        metallib=metallib,
+    )
     if cpu_threads < 0:
         raise ValueError(f"cpu_threads must be non-negative, got {cpu_threads}")
     if batch_steps < 0:
@@ -495,7 +534,6 @@ def solve(
     times = sample_times(duration, sample_interval)
     time_count = len(times)
     gauge_count = len(case.gauges)
-    cell_count = len(case.cells)
 
     sample_cap = time_count * gauge_count
     samples_buf = np.empty(sample_cap, dtype=SAMPLE_DTYPE)
@@ -509,7 +547,7 @@ def solve(
         cfl=float(cfl),
         cpu_threads=int(cpu_threads),
         batch_steps=int(batch_steps),
-        backend=BACKENDS[backend],
+        backend=BACKENDS[effective_backend],
         scheme=SCHEMES[scheme],
         metallib_path=_resolve_metallib_path(metallib),
     )
@@ -527,6 +565,25 @@ def solve(
         err_buf,
         _ERR_BUF_CAP,
     )
+    if (
+        status == 2
+        and backend == "auto"
+        and effective_backend == "metal"
+        and err_buf.value.decode("utf-8", errors="replace").strip() == "no Metal device available"
+    ):
+        _METAL_DEVICE_UNAVAILABLE = True
+        options.backend = BACKENDS["cpu"]
+        status = lib.hydro_solve(
+            ctypes.byref(case_view),
+            ctypes.byref(options),
+            _data_ptr(samples_buf),
+            sample_cap,
+            _data_ptr(final_buf),
+            cell_count,
+            ctypes.byref(stats),
+            err_buf,
+            _ERR_BUF_CAP,
+        )
     _check_status(status, err_buf)
 
     samples_2d = samples_buf.reshape((time_count, gauge_count))

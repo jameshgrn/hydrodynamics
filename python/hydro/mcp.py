@@ -97,9 +97,9 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "backend": {
                     "type": "string",
-                    "enum": ["metal", "cpu", "cpu-fp32"],
-                    "default": "metal",
-                    "description": "Solver backend.",
+                    "enum": ["auto", "metal", "cpu", "cpu-fp32"],
+                    "default": "auto",
+                    "description": "Solver backend ('auto' selects CPU on small meshes and Metal at scale).",
                 },
                 "scheme": {
                     "type": "string",
@@ -280,7 +280,7 @@ def _dispatch_tool(name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
         net = _network_from_args(arguments)
         duration = _as_float(arguments["duration"], "duration")
         sample_interval = _as_float(arguments["sample_interval"], "sample_interval")
-        backend = arguments.get("backend", "metal")
+        backend = arguments.get("backend", "auto")
         scheme = arguments.get("scheme", "second")
         max_step = _as_float(arguments.get("max_step", 180.0), "max_step")
         cfl = _as_float(arguments.get("cfl", 0.45), "cfl")

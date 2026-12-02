@@ -10,6 +10,7 @@ import numpy as np
 
 from ._bundle import load_network, save_network, schema_spec
 from ._core import (
+    AUTO_METAL_MIN_CELLS,
     BOUNDARY_DTYPE,
     BOUNDARY_SAMPLE_DTYPE,
     CELL_DTYPE,
@@ -32,6 +33,7 @@ from ._core import (
     GaugeStation,
     Result,
     Scheme,
+    resolve_backend,
     sample_times,
     solve,
 )
@@ -43,6 +45,7 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
 __all__ = [
+    "AUTO_METAL_MIN_CELLS",
     "BOUNDARY_DTYPE",
     "BOUNDARY_SAMPLE_DTYPE",
     "CELL_DTYPE",
@@ -70,6 +73,7 @@ __all__ = [
     "fit_transect",
     "inspect_network",
     "load_network",
+    "resolve_backend",
     "sample_times",
     "save_network",
     "schema_spec",
@@ -554,7 +558,7 @@ class Network:
         sample_interval: float,
         max_step: float = 180.0,
         cfl: float = 0.45,
-        backend: Backend = "metal",
+        backend: Backend = "auto",
         scheme: Scheme = "second",
         cpu_threads: int = 0,
         batch_steps: int = 0,

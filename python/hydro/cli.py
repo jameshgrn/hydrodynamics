@@ -67,7 +67,7 @@ def _solve_payload(
     *,
     duration: float,
     sample_interval: float,
-    backend: Backend = "metal",
+    backend: Backend = "auto",
     scheme: Scheme = "second",
     max_step: float = 180.0,
     cfl: float = 0.45,
@@ -161,9 +161,9 @@ def _build_parser() -> _JsonArgumentParser:
     solve_p.add_argument("--sample-interval", type=float, required=True, help="Output sampling interval in seconds.")
     solve_p.add_argument(
         "--backend",
-        choices=("metal", "cpu", "cpu-fp32"),
-        default="metal",
-        help="Execution backend (default: metal).",
+        choices=("auto", "metal", "cpu", "cpu-fp32"),
+        default="auto",
+        help="Execution backend (default: auto).",
     )
     solve_p.add_argument(
         "--scheme",

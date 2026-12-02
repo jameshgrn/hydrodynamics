@@ -228,6 +228,12 @@ def test_cli_schema_inspect_warm_start_and_solve(
     tbl = pq.read_table(out_parquet)
     assert tbl.num_rows == 12
 
+    # Default backend ("auto") selects CPU FP64 on small bundles without requiring --backend.
+    assert cli_main(["solve", str(bundle_dir), "--duration", "120", "--sample-interval", "60"]) == 0
+    auto_cli_out = json.loads(capsys.readouterr().out)
+    assert auto_cli_out["ok"] is True
+    assert auto_cli_out["device"].startswith("CPU FP64")
+
 
 def test_cli_json_errors(
     tmp_path: Path,

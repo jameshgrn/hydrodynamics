@@ -322,3 +322,75 @@ def test_agentic_end_to_end_workflow(tmp_path) -> None:
     )
     assert ens.stage.shape == (2, 6, 1)
     assert float(ens.stage[1, -1, 0]) > float(ens.stage[0, -1, 0])
+
+
+def test_auto_backend_crossover_and_fallback(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    import hydro._core as core
+
+    monkeypatch.setattr(core, "_METAL_DEVICE_UNAVAILABLE", False)
+    fake_metallib = tmp_path / "dummy.metallib"
+    fake_metallib.write_bytes(b"stub")
+
+    assert hydro.resolve_backend("auto", cell_count=639, scheme="second", metallib=fake_metallib) == "cpu"
+    assert hydro.resolve_backend("auto", cell_count=640, scheme="second", metallib=fake_metallib) == "metal"
+    assert hydro.resolve_backend("auto", cell_count=1023, scheme="first", metallib=fake_metallib) == "cpu"
+    assert hydro.resolve_backend("auto", cell_count=1024, scheme="first", metallib=fake_metallib) == "metal"
+    assert hydro.resolve_backend("cpu", cell_count=5000, scheme="second", metallib=fake_metallib) == "cpu"
+    assert hydro.resolve_backend("metal", cell_count=10, scheme="second", metallib=fake_metallib) == "metal"
+
+    with pytest.raises(ValueError, match="unknown backend"):
+        hydro.resolve_backend("cuda", cell_count=100)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="unknown scheme"):
+        hydro.resolve_backend("auto", cell_count=100, scheme="third")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="non-negative"):
+        hydro.resolve_backend("auto", cell_count=-1)
+
+    small = hydro.Network()
+    small.add_reach("r", dx=25.0, bed=0.0, width=10.0, manning=0.03, initial_stage=2.0, cells=40)
+    small.add_pulse_boundary("r", "left", "discharge", base=15.0)
+    small.add_pulse_boundary("r", "right", "stage", base=2.0)
+    small.add_gauge("mid", "r", 500.0)
+
+    small_res = small.solve(duration=120.0, sample_interval=60.0)
+    assert small_res.device.startswith("CPU FP64")
+
+    small_ens = hydro.sweep_ensemble(
+        small,
+        {"manning_scale": [0.9, 1.1]},
+        duration=120.0,
+        sample_interval=60.0,
+    )
+    assert small_ens.device.startswith("CPU FP64")
+
+    large = hydro.Network()
+    large.add_reach("r", dx=10.0, bed=0.0, width=10.0, manning=0.03, initial_stage=2.0, cells=700)
+    large.add_pulse_boundary("r", "left", "discharge", base=15.0)
+    large.add_pulse_boundary("r", "right", "stage", base=2.0)
+    large.add_gauge("mid", "r", 3500.0)
+
+    auto_large = large.solve(duration=60.0, sample_interval=30.0)
+    cpu_large = large.solve(duration=60.0, sample_interval=30.0, backend="cpu")
+    assert float(np.max(np.abs(auto_large.stage - cpu_large.stage))) < 1e-3
+
+    # Verify Metal vs headless fallback matches actual device availability.
+    try:
+        large.solve(duration=60.0, sample_interval=30.0, backend="metal")
+        has_metal = True
+    except RuntimeError as exc:
+        if "no Metal device available" in str(exc):
+            has_metal = False
+        else:
+            raise
+
+    if has_metal:
+        assert not auto_large.device.startswith("CPU")
+        scaled_ens = hydro.sweep_ensemble(
+            small,
+            {"manning_scale": np.linspace(0.9, 1.1, 20)},
+            duration=60.0,
+            sample_interval=30.0,
+        )
+        assert not scaled_ens.device.startswith("CPU")
+    else:
+        assert auto_large.device.startswith("CPU FP64")
+        assert core._METAL_DEVICE_UNAVAILABLE is True

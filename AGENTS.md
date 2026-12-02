@@ -45,7 +45,8 @@ net.warm_start()  # Computes steady GVF initial_area & initial_discharge in-plac
 diags = net.inspect(duration=86400.0)
 assert not [d for d in diags if d.severity == "error"], diags
 
-res = net.solve(duration=86400.0, sample_interval=900.0, backend="metal", scheme="second")
+res = net.solve(duration=86400.0, sample_interval=900.0, backend="auto", scheme="second")
+# backend="auto" (default) picks "cpu" below 640 cells (2nd-order) / 1,024 cells (1st-order) and "metal" above.
 
 # Zero-copy SQL query directly over Result via Arrow PyCapsule:
 con = duckdb.connect()
