@@ -1,15 +1,19 @@
 #include "hydro/model.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 
 namespace {
 
@@ -51,13 +55,27 @@ Defaults: 72 hours, seed 1, samples every 900 seconds. Run uses 100,000 cells.
 }
 
 template<class T> T number(std::string_view value, std::string_view flag) {
-    T parsed{};
-    const auto end = value.data() + value.size();
-    const auto [ptr, error] = std::from_chars(value.data(), end, parsed);
-    if (error != std::errc{} || ptr != end) {
-        throw std::invalid_argument("invalid value for " + std::string(flag));
+    if constexpr (std::is_floating_point_v<T>) {
+        if (value.empty() || std::isspace(static_cast<unsigned char>(value.front()))) {
+            throw std::invalid_argument("invalid value for " + std::string(flag));
+        }
+        const std::string copy(value);
+        char* end_ptr = nullptr;
+        errno = 0;
+        const double raw = std::strtod(copy.c_str(), &end_ptr);
+        if (errno != 0 || end_ptr != copy.c_str() + copy.size() || !std::isfinite(raw)) {
+            throw std::invalid_argument("invalid value for " + std::string(flag));
+        }
+        return static_cast<T>(raw);
+    } else {
+        T parsed{};
+        const auto end = value.data() + value.size();
+        const auto [ptr, error] = std::from_chars(value.data(), end, parsed);
+        if (error != std::errc{} || ptr != end) {
+            throw std::invalid_argument("invalid value for " + std::string(flag));
+        }
+        return parsed;
     }
-    return parsed;
 }
 
 Arguments parse(int argc, char** argv) {
