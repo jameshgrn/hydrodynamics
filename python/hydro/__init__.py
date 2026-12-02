@@ -18,6 +18,7 @@ from ._core import (
     DRY_DEPTH,
     GRAVITY,
     JUNCTION_DTYPE,
+    LATERAL_SOURCE_DTYPE,
     LEFT_END,
     LINKS_DTYPE,
     PORT_BIT,
@@ -53,6 +54,7 @@ __all__ = [
     "DRY_DEPTH",
     "GRAVITY",
     "JUNCTION_DTYPE",
+    "LATERAL_SOURCE_DTYPE",
     "LEFT_END",
     "LINKS_DTYPE",
     "PORT_BIT",
@@ -108,6 +110,25 @@ class _GaugeSpec:
     weight: float
 
 
+@dataclass(frozen=True, slots=True)
+class _LateralSpec:
+    name: str
+    reach: str
+    start_m: float
+    end_m: float
+    is_point: bool
+    per_meter: bool
+    base: float
+    amplitude: float
+    start: float
+    duration: float
+    first_sample: int
+    sample_count: int
+    sample_slot: int | None
+    cells: tuple[int, ...]
+    scales: tuple[float, ...]
+
+
 def _lerp_scalar(left_val: float, right_val: float, weight: float) -> float:
     return right_val if weight == 1.0 else left_val + weight * (right_val - left_val)
 
@@ -139,6 +160,8 @@ class Network:
         self._assigned_ports: set[int] = set()
         self._gauges: list[_GaugeSpec] = []
         self._gauge_names: set[str] = set()
+        self._lateral_sources: list[_LateralSpec] = []
+        self._lateral_names: set[str] = set()
         self._cell_count = 0
 
     def add_reach(
@@ -378,6 +401,188 @@ class Network:
         self._boundary_sample_count += len(t_arr)
         self._boundaries.append((port, kind_id, 0.0, 0.0, 0.0, 0.0, first_sample, len(t_arr)))
 
+    def _resolve_lateral_target(
+        self,
+        reach: str,
+        *,
+        distance_m: float | None,
+        start_m: float | None,
+        end_m: float | None,
+        per_meter: bool,
+        name: str | None,
+    ) -> tuple[str, float, float, bool, bool, tuple[int, ...], tuple[float, ...]]:
+        if reach not in self._reaches:
+            raise ValueError(f"unknown reach {reach!r}")
+        info = self._reaches[reach]
+        reach_idx = list(self._reaches.keys()).index(reach)
+        reach_dx = self._cells[reach_idx]["dx"]
+
+        if name is None:
+            k = len(self._lateral_sources)
+            resolved_name = f"lateral_{k}"
+            while resolved_name in self._lateral_names:
+                k += 1
+                resolved_name = f"lateral_{k}"
+        else:
+            if not isinstance(name, str) or not name or name in self._lateral_names:
+                raise ValueError(f"invalid or duplicate lateral source name {name!r}")
+            resolved_name = name
+
+        if distance_m is not None:
+            if start_m is not None or end_m is not None:
+                raise ValueError("cannot combine distance_m with start_m/end_m")
+            if per_meter:
+                raise ValueError("per_meter=True requires an interval [start_m, end_m], not a point distance_m")
+            d = float(distance_m)
+            if not np.isfinite(d) or d < 0.0 or d > info.length:
+                raise ValueError(f"lateral source {resolved_name!r} distance_m {d} must be within [0, {info.length}]")
+            edges = np.concatenate(([0.0], np.cumsum(reach_dx)))
+            if d >= info.length:
+                local_idx = info.count - 1
+            else:
+                local_idx = int(np.searchsorted(edges[1:], d, side="right"))
+                local_idx = max(0, min(local_idx, info.count - 1))
+            self._lateral_names.add(resolved_name)
+            return (resolved_name, d, d, True, False, (info.first + local_idx,), (1.0,))
+
+        s_m = 0.0 if start_m is None else float(start_m)
+        e_m = float(info.length) if end_m is None else float(end_m)
+        if not (np.isfinite(s_m) and np.isfinite(e_m)):
+            raise ValueError(f"lateral source {resolved_name!r} start_m and end_m must be finite")
+        if s_m < 0.0:
+            raise ValueError(f"lateral source {resolved_name!r} start_m ({s_m}) must be >= 0")
+        if e_m > info.length + 1e-9:
+            raise ValueError(
+                f"lateral source {resolved_name!r} end_m ({e_m}) exceeds reach {reach!r} length ({info.length})"
+            )
+        e_m = min(e_m, float(info.length))
+        if not (s_m < e_m):
+            raise ValueError(f"lateral source {resolved_name!r} interval [{s_m}, {e_m}] must have start_m < end_m")
+
+        edges = np.concatenate(([0.0], np.cumsum(reach_dx)))
+        edges[-1] = float(info.length)
+        overlaps = np.maximum(0.0, np.minimum(edges[1:], e_m) - np.maximum(edges[:-1], s_m))
+        active = np.flatnonzero(overlaps > 1e-12)
+        if len(active) == 0:
+            raise ValueError(f"lateral source {resolved_name!r} interval [{s_m}, {e_m}] has no cell overlap")
+        span = e_m - s_m
+        scales = tuple(float(overlaps[i] if per_meter else overlaps[i] / span) for i in active)
+        cells = tuple(int(info.first + int(i)) for i in active)
+        self._lateral_names.add(resolved_name)
+        return (resolved_name, s_m, e_m, False, bool(per_meter), cells, scales)
+
+    def add_lateral_pulse(
+        self,
+        reach: str,
+        *,
+        base: float,
+        amplitude: float = 0.0,
+        start: float = 0.0,
+        duration: float = 0.0,
+        distance_m: float | None = None,
+        start_m: float | None = None,
+        end_m: float | None = None,
+        per_meter: bool = False,
+        name: str | None = None,
+    ) -> str:
+        """Attach an analytical cosine-pulse lateral inflow or loss along `reach`."""
+        values = (float(base), float(amplitude), float(start), float(duration))
+        if not all(np.isfinite(values)):
+            raise ValueError("lateral pulse parameters must be finite")
+        if values[3] < 0.0 or (values[1] != 0.0 and values[3] == 0.0):
+            raise ValueError("lateral pulse duration must be >= 0 (and > 0 when amplitude != 0)")
+
+        resolved_name, s_m, e_m, is_point, is_per_meter, cells, scales = self._resolve_lateral_target(
+            reach,
+            distance_m=distance_m,
+            start_m=start_m,
+            end_m=end_m,
+            per_meter=per_meter,
+            name=name,
+        )
+        self._lateral_sources.append(
+            _LateralSpec(
+                name=resolved_name,
+                reach=reach,
+                start_m=s_m,
+                end_m=e_m,
+                is_point=is_point,
+                per_meter=is_per_meter,
+                base=values[0],
+                amplitude=values[1],
+                start=values[2],
+                duration=values[3],
+                first_sample=0,
+                sample_count=0,
+                sample_slot=None,
+                cells=cells,
+                scales=scales,
+            )
+        )
+        return resolved_name
+
+    def add_lateral_series(
+        self,
+        reach: str,
+        *,
+        times: Any,
+        values: Any,
+        distance_m: float | None = None,
+        start_m: float | None = None,
+        end_m: float | None = None,
+        per_meter: bool = False,
+        name: str | None = None,
+    ) -> str:
+        """Attach a piecewise-linear time-series lateral inflow or loss along `reach`."""
+        t_arr = np.asarray(times, dtype=np.float64)
+        v_arr = np.asarray(values, dtype=np.float64)
+        if t_arr.ndim != 1 or v_arr.ndim != 1 or t_arr.shape != v_arr.shape:
+            raise ValueError("lateral series times and values must be 1D arrays of equal length")
+        if len(t_arr) < 2:
+            raise ValueError("lateral series requires at least 2 samples")
+        if not (np.isfinite(t_arr).all() and np.isfinite(v_arr).all()):
+            raise ValueError("lateral series times and values must be finite")
+        if not (np.diff(t_arr) > 0.0).all():
+            raise ValueError("lateral series times must be strictly increasing")
+
+        resolved_name, s_m, e_m, is_point, is_per_meter, cells, scales = self._resolve_lateral_target(
+            reach,
+            distance_m=distance_m,
+            start_m=start_m,
+            end_m=end_m,
+            per_meter=per_meter,
+            name=name,
+        )
+
+        first_sample = self._boundary_sample_count
+        samples = np.empty(len(t_arr), dtype=BOUNDARY_SAMPLE_DTYPE)
+        samples["time"] = t_arr
+        samples["value"] = v_arr
+        self._boundary_samples.append(samples)
+        sample_slot = len(self._boundary_samples) - 1
+        self._boundary_sample_count += len(t_arr)
+
+        self._lateral_sources.append(
+            _LateralSpec(
+                name=resolved_name,
+                reach=reach,
+                start_m=s_m,
+                end_m=e_m,
+                is_point=is_point,
+                per_meter=is_per_meter,
+                base=0.0,
+                amplitude=0.0,
+                start=0.0,
+                duration=0.0,
+                first_sample=first_sample,
+                sample_count=len(t_arr),
+                sample_slot=sample_slot,
+                cells=cells,
+                scales=scales,
+            )
+        )
+        return resolved_name
+
     def add_gauge(self, name: str, reach: str, distance_m: float) -> None:
         """Record a gauge at `distance_m` from the left end of `reach`."""
         if not name or name in self._gauge_names:
@@ -474,6 +679,8 @@ class Network:
         boundaries: Any = None,
         boundary_series: Any = None,
         gauges: Any = None,
+        sources: Any = None,
+        source_series: Any = None,
     ) -> Network:
         """Build a `Network` from dicts, DataFrames, GeoDataFrames, Arrow tables, or DuckDB relations."""
         from ._tabular import network_from_tables
@@ -486,6 +693,8 @@ class Network:
             boundaries=boundaries,
             boundary_series=boundary_series,
             gauges=gauges,
+            sources=sources,
+            source_series=source_series,
         )
 
     def to_tables(self) -> dict[str, pa.Table]:
@@ -538,6 +747,17 @@ class Network:
                 raw_gauges.append(g.right_cell)
         gauges = np.asarray(raw_gauges, dtype=np.uint32)
 
+        source_rows = [
+            (cell, 0, spec.base, spec.amplitude, spec.start, spec.duration, scale, spec.first_sample, spec.sample_count)
+            for spec in self._lateral_sources
+            for cell, scale in zip(spec.cells, spec.scales)
+        ]
+        sources = (
+            np.array(source_rows, dtype=LATERAL_SOURCE_DTYPE)
+            if source_rows
+            else np.empty(0, dtype=LATERAL_SOURCE_DTYPE)
+        )
+
         case = Case(
             cells=cells,
             initial=initial,
@@ -547,6 +767,7 @@ class Network:
             boundaries=boundaries,
             gauges=gauges,
             boundary_samples=boundary_samples,
+            sources=sources,
         )
         case.compute_cfl_lengths()
         return case

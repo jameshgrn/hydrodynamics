@@ -292,14 +292,16 @@ def fit_transect(
     )
 
 
-def _evaluate_boundary_at(
-    boundary: tuple[int, int, float, float, float, float, int, int],
+def _evaluate_forcing_at(
+    base: float,
+    amplitude: float,
+    start: float,
+    duration: float,
+    first_sample: int,
+    sample_count: int,
     samples: np.ndarray,
     t0: float,
 ) -> float:
-    _, kind_id, base, amplitude, start, duration, first_sample, sample_count = boundary
-    if kind_id == WALL_BOUNDARY:
-        return 0.0
     if sample_count != 0:
         series = samples[first_sample : first_sample + sample_count]
         return float(np.interp(t0, series["time"], series["value"]))
@@ -310,6 +312,17 @@ def _evaluate_boundary_at(
         return float(base)
     shape = 4.0 * x * (1.0 - x)
     return float(base + amplitude * shape * shape)
+
+
+def _evaluate_boundary_at(
+    boundary: tuple[int, int, float, float, float, float, int, int],
+    samples: np.ndarray,
+    t0: float,
+) -> float:
+    _, kind_id, base, amplitude, start, duration, first_sample, sample_count = boundary
+    if kind_id == WALL_BOUNDARY:
+        return 0.0
+    return _evaluate_forcing_at(base, amplitude, start, duration, first_sample, sample_count, samples, t0)
 
 
 def _cell_hydraulics(
@@ -347,6 +360,11 @@ def _critical_depth(width: float, side_slope: float, abs_discharge: float) -> fl
     return float(brentq(f, 0.0, h_hi, xtol=1e-12, rtol=1e-12))
 
 
+def _reach_cell_discharges(q_left: float, r_qlat: np.ndarray) -> np.ndarray:
+    cum_before = np.concatenate(([0.0], np.cumsum(r_qlat[:-1])))
+    return q_left + cum_before + 0.5 * r_qlat
+
+
 def _step_gvf(
     z1: float,
     bed1: float,
@@ -358,25 +376,43 @@ def _step_gvf(
     side2: float,
     manning2: float,
     ds: float,
-    discharge: float,
+    q1: float,
+    q2: float,
     going_upstream: bool,
 ) -> float:
-    abs_q = abs(discharge)
-    hc1 = _critical_depth(width1, side1, abs_q)
-    hc2 = _critical_depth(width2, side2, abs_q)
+    abs_q1 = abs(q1)
+    abs_q2 = abs(q2)
+    hc1 = _critical_depth(width1, side1, abs_q1)
+    hc2 = _critical_depth(width2, side2, abs_q2)
     h1_eff = max(z1 - bed1, _SUBCRITICAL_FROUDE_FLOOR * hc1, _MIN_WET_DEPTH_M)
     h2_min = max(_SUBCRITICAL_FROUDE_FLOOR * hc2, _MIN_WET_DEPTH_M)
     z2_min = bed2 + h2_min
 
-    _, vh1, sf1 = _cell_hydraulics(h1_eff, width1, side1, manning1, abs_q)
+    area1, vh1, sf1 = _cell_hydraulics(h1_eff, width1, side1, manning1, abs_q1)
     head1 = (bed1 + h1_eff) + vh1
+
+    # Zero-momentum lateral inflow adds momentum drag (u / (g A)) dQ along the flow;
+    # momentum-carrying lateral outflow has zero net drag relative to Bernoulli head.
+    if q1 * q2 < 0.0:
+        dq_inflow = 0.0
+    elif going_upstream:
+        dq_inflow = max(0.0, abs_q1 - abs_q2)
+    else:
+        dq_inflow = max(0.0, abs_q2 - abs_q1)
+    u1_over_ga1 = 0.0 if abs_q1 == 0.0 else abs_q1 / (GRAVITY * area1 * area1)
+
+    def inflow_head_loss(area2: float) -> float:
+        if dq_inflow == 0.0:
+            return 0.0
+        u2_over_ga2 = 0.0 if abs_q2 == 0.0 else abs_q2 / (GRAVITY * area2 * area2)
+        return 0.5 * (u1_over_ga1 + u2_over_ga2) * dq_inflow
 
     if going_upstream:
         rhs = head1 + 0.5 * ds * sf1
 
         def res_up(z2: float) -> float:
-            _, vh2, sf2 = _cell_hydraulics(z2 - bed2, width2, side2, manning2, abs_q)
-            return z2 + vh2 - 0.5 * ds * sf2 - rhs
+            area2, vh2, sf2 = _cell_hydraulics(z2 - bed2, width2, side2, manning2, abs_q2)
+            return z2 + vh2 - 0.5 * ds * sf2 - inflow_head_loss(area2) - rhs
 
         if res_up(z2_min) >= 0.0:
             return z2_min
@@ -390,8 +426,8 @@ def _step_gvf(
     rhs = head1 - 0.5 * ds * sf1
 
     def energy_plus_friction(z2: float) -> float:
-        _, vh2, sf2 = _cell_hydraulics(z2 - bed2, width2, side2, manning2, abs_q)
-        return z2 + vh2 + 0.5 * ds * sf2
+        area2, vh2, sf2 = _cell_hydraulics(z2 - bed2, width2, side2, manning2, abs_q2)
+        return z2 + vh2 + 0.5 * ds * sf2 + inflow_head_loss(area2)
 
     step = max(1.0, abs(rhs - z2_min) + 1.0)
     z_hi = z2_min + step
@@ -416,24 +452,35 @@ def _integrate_reach(
     cells: np.ndarray,
     from_end: int,
     z_port: float,
-    discharge: float,
+    q_left: float,
+    r_qlat: np.ndarray,
 ) -> tuple[np.ndarray, float]:
     count = len(cells)
     stages = np.empty(count, dtype=np.float64)
-    going_upstream = (from_end == RIGHT_END and discharge >= 0.0) or (from_end == LEFT_END and discharge < 0.0)
+    q_right = q_left + float(np.sum(r_qlat))
+    q_cells = _reach_cell_discharges(q_left, r_qlat)
 
     if from_end == RIGHT_END:
         end_idx = count - 1
         order = range(count - 2, -1, -1)
         prev_offset = 1
         far_idx = 0
+        q_port_end = q_right
+        q_port_far = q_left
     else:
         end_idx = 0
         order = range(1, count)
         prev_offset = -1
         far_idx = count - 1
+        q_port_end = q_left
+        q_port_far = q_right
+
+    def is_upstream(q_prev: float, q_curr: float) -> bool:
+        q_mid = 0.5 * (q_prev + q_curr)
+        return (from_end == RIGHT_END and q_mid >= 0.0) or (from_end == LEFT_END and q_mid < 0.0)
 
     c_end = cells[end_idx]
+    q_end_cell = float(q_cells[end_idx])
     stages[end_idx] = _step_gvf(
         z_port,
         float(c_end["bed"]),
@@ -445,14 +492,17 @@ def _integrate_reach(
         float(c_end["side_slope"]),
         float(c_end["manning"]),
         0.5 * float(c_end["dx"]),
-        discharge,
-        going_upstream,
+        q_port_end,
+        q_end_cell,
+        is_upstream(q_port_end, q_end_cell),
     )
 
     for i in order:
         c_prev = cells[i + prev_offset]
         c_curr = cells[i]
         ds = 0.5 * (float(c_prev["dx"]) + float(c_curr["dx"]))
+        q_prev = float(q_cells[i + prev_offset])
+        q_curr = float(q_cells[i])
         stages[i] = _step_gvf(
             stages[i + prev_offset],
             float(c_prev["bed"]),
@@ -464,11 +514,13 @@ def _integrate_reach(
             float(c_curr["side_slope"]),
             float(c_curr["manning"]),
             ds,
-            discharge,
-            going_upstream,
+            q_prev,
+            q_curr,
+            is_upstream(q_prev, q_curr),
         )
 
     c_far = cells[far_idx]
+    q_far_cell = float(q_cells[far_idx])
     z_far_port = _step_gvf(
         stages[far_idx],
         float(c_far["bed"]),
@@ -480,8 +532,9 @@ def _integrate_reach(
         float(c_far["side_slope"]),
         float(c_far["manning"]),
         0.5 * float(c_far["dx"]),
-        discharge,
-        going_upstream,
+        q_far_cell,
+        q_port_far,
+        is_upstream(q_far_cell, q_port_far),
     )
     return stages, z_far_port
 
@@ -491,6 +544,7 @@ def _solve_network_stages(
     reach_nodes: list[tuple[int, int]],
     stage_seeds: dict[int, float],
     discharges: np.ndarray,
+    reach_qlats: list[np.ndarray],
 ) -> tuple[list[np.ndarray], list[float]]:
     node_stage: dict[int, float] = dict(stage_seeds)
     adjacency: dict[int, list[tuple[int, int, int]]] = {}
@@ -508,7 +562,9 @@ def _solve_network_stages(
         for r_idx, from_end, other_node in adjacency.get(node, ()):
             if reach_stages[r_idx] is not None:
                 continue
-            stages, z_other = _integrate_reach(reach_cells[r_idx], from_end, z_node, float(discharges[r_idx]))
+            stages, z_other = _integrate_reach(
+                reach_cells[r_idx], from_end, z_node, float(discharges[r_idx]), reach_qlats[r_idx]
+            )
             reach_stages[r_idx] = stages
             if other_node in node_stage:
                 mismatches.append(z_other - node_stage[other_node])
@@ -528,6 +584,7 @@ def _solve_discharge_and_stages(
     stage_seeds: dict[int, float],
     a_eq: np.ndarray,
     b_eq: np.ndarray,
+    reach_qlats: list[np.ndarray],
 ) -> tuple[np.ndarray, list[np.ndarray]]:
     n_reaches = len(reach_cells)
     if len(a_eq) == 0:
@@ -545,7 +602,7 @@ def _solve_discharge_and_stages(
             raise ValueError(f"inconsistent steady discharge boundaries (residual {res:.3e})")
 
     if rank == n_reaches:
-        stages, _ = _solve_network_stages(reach_cells, reach_nodes, stage_seeds, q_part)
+        stages, _ = _solve_network_stages(reach_cells, reach_nodes, stage_seeds, q_part, reach_qlats)
         return q_part, stages
 
     if rank != n_reaches - 1:
@@ -555,7 +612,7 @@ def _solve_discharge_and_stages(
 
     def loop_residual(alpha: float) -> float:
         q_trial = q_part + alpha * null_vec
-        _, mismatches = _solve_network_stages(reach_cells, reach_nodes, stage_seeds, q_trial)
+        _, mismatches = _solve_network_stages(reach_cells, reach_nodes, stage_seeds, q_trial, reach_qlats)
         if not mismatches:
             raise ValueError("expected a loop or multi-stage closure constraint, found none")
         return mismatches[0]
@@ -589,7 +646,7 @@ def _solve_discharge_and_stages(
             raise ValueError("steady loop stage closure failed to converge")
 
     q_final = q_part + alpha_opt * null_vec
-    stages, _ = _solve_network_stages(reach_cells, reach_nodes, stage_seeds, q_final)
+    stages, _ = _solve_network_stages(reach_cells, reach_nodes, stage_seeds, q_final, reach_qlats)
     return q_final, stages
 
 
@@ -606,6 +663,29 @@ def warm_start_network(network: Network, *, t0: float = 0.0) -> None:
         if network._boundary_samples
         else np.empty(0, dtype=BOUNDARY_SAMPLE_DTYPE)
     )
+
+    total_cells = sum(info.count for info in network._reaches.values())
+    cell_q_lat = np.zeros(total_cells, dtype=np.float64)
+    for spec in getattr(network, "_lateral_sources", ()):
+        raw_val = _evaluate_forcing_at(
+            spec.base,
+            spec.amplitude,
+            spec.start,
+            spec.duration,
+            spec.first_sample,
+            spec.sample_count,
+            all_samples,
+            t0_val,
+        )
+        for cell_idx, scale in zip(spec.cells, spec.scales):
+            cell_q_lat[cell_idx] += scale * raw_val
+
+    reach_qlats: list[np.ndarray] = []
+    q_lat_total = np.empty(len(network._reaches), dtype=np.float64)
+    for r_idx, info in enumerate(network._reaches.values()):
+        r_qlat = cell_q_lat[info.first : info.first + info.count]
+        reach_qlats.append(r_qlat)
+        q_lat_total[r_idx] = float(np.sum(r_qlat))
 
     port_to_reach: dict[int, tuple[int, int]] = {}
     for r_idx, info in enumerate(network._reaches.values()):
@@ -627,7 +707,7 @@ def warm_start_network(network: Network, *, t0: float = 0.0) -> None:
 
     for boundary in network._boundaries:
         port, kind_id = boundary[0], boundary[1]
-        r_idx, _ = port_to_reach[port]
+        r_idx, end_id = port_to_reach[port]
         val = _evaluate_boundary_at(boundary, all_samples, t0_val)
         node_id = next_node
         next_node += 1
@@ -638,7 +718,7 @@ def warm_start_network(network: Network, *, t0: float = 0.0) -> None:
             row = np.zeros(n_reaches, dtype=np.float64)
             row[r_idx] = 1.0
             rows.append(row)
-            rhs.append(val)
+            rhs.append(val - float(q_lat_total[r_idx]) if end_id == RIGHT_END else val)
         else:
             raise ValueError(f"unsupported boundary kind id {kind_id}")
 
@@ -647,19 +727,26 @@ def warm_start_network(network: Network, *, t0: float = 0.0) -> None:
 
     for p1, p2, p3 in network._junctions:
         row = np.zeros(n_reaches, dtype=np.float64)
+        j_rhs = 0.0
         for port in (p1, p2, p3):
             r_idx, end_id = port_to_reach[port]
-            row[r_idx] += 1.0 if end_id == RIGHT_END else -1.0
+            if end_id == RIGHT_END:
+                row[r_idx] += 1.0
+                j_rhs -= float(q_lat_total[r_idx])
+            else:
+                row[r_idx] -= 1.0
         rows.append(row)
-        rhs.append(0.0)
+        rhs.append(j_rhs)
 
     a_eq = np.vstack(rows) if rows else np.empty((0, n_reaches), dtype=np.float64)
     b_eq = np.asarray(rhs, dtype=np.float64)
     reach_nodes = [(port_to_node[info.left_port], port_to_node[info.right_port]) for info in network._reaches.values()]
 
-    discharges, reach_stages = _solve_discharge_and_stages(network._cells, reach_nodes, stage_seeds, a_eq, b_eq)
+    discharges, reach_stages = _solve_discharge_and_stages(
+        network._cells, reach_nodes, stage_seeds, a_eq, b_eq, reach_qlats
+    )
 
-    for r_idx, (cells, stages) in enumerate(zip(network._cells, reach_stages)):
+    for r_idx, (cells, stages, r_qlat) in enumerate(zip(network._cells, reach_stages, reach_qlats)):
         depth = stages - cells["bed"]
         network._initial[r_idx]["area"] = depth * (cells["width"] + cells["side_slope"] * depth)
-        network._initial[r_idx]["discharge"] = float(discharges[r_idx])
+        network._initial[r_idx]["discharge"] = _reach_cell_discharges(float(discharges[r_idx]), r_qlat)

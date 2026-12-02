@@ -39,6 +39,9 @@ net.add_reach("main", dx=250.0, bed=bed_z, width=sec.width_m, side_slope=sec.sid
               manning=sec.manning, initial_stage=bed_z + 2.0)
 net.add_series_boundary("main", "left", "discharge", times=[0.0, 86400.0], values=[800.0, 2400.0])
 net.add_pulse_boundary("main", "right", "stage", base=10.0)
+# Optional point or distributed lateral inflows (> 0) and diversions/losses (< 0):
+net.add_lateral_series("main", times=[0.0, 86400.0], values=[-120.0, -350.0], distance_m=3000.0, name="diversion")
+net.add_lateral_pulse("main", base=25.0, start_m=500.0, end_m=2500.0, name="runoff")
 net.add_gauge("mid", "main", distance_m=5000.0)
 
 net.warm_start()  # Computes steady GVF initial_area & initial_discharge in-place
@@ -63,6 +66,8 @@ Pass dicts, Pandas/Polars/GeoPandas DataFrames, PyArrow tables, or DuckDB relati
   - `junctions`: `reach_1`, `end_1`, `reach_2`, `end_2`, `reach_3`, `end_3`.
 - `boundaries`: `reach`, `end` (`"left"|"right"`), `kind` (`"wall"|"stage"|"discharge"`), optional `base`, `amplitude`, `start`, `duration`.
 - `boundary_series`: `reach`, `end`, `time_s`, `value`, optional `kind`.
+- `sources` (optional): `reach`, `base`, optional `name`, `distance_m` (point) or `start_m`/`end_m` (interval), `per_meter`, `amplitude`, `start`, `duration`.
+- `source_series` (optional): `reach`, `time_s`, `value`, optional `name`, `distance_m`, `start_m`, `end_m`, `per_meter`.
 - `gauges`: `name` (or `gauge`), `reach`, `distance_m`.
 
 Save/load self-contained Parquet+JSON bundles with `net.save("case_dir")` and `hydro.Network.load("case_dir")`.
@@ -77,7 +82,7 @@ ens = hydro.sweep_ensemble(net, params, duration=86400.0, sample_interval=900.0,
 # Query all runs at once in DuckDB:
 con.sql("SELECT run_id, gauge, MAX(stage_m) FROM ens GROUP BY run_id, gauge").show()
 ```
-Supported `sweep_ensemble` parameter columns: `run_id`, `manning_scale`, `manning`, `manning:<reach>`, `bed_offset`, `bed_offset:<reach>`, `width_scale`, `width_scale:<reach>`, `inflow_scale`, `boundary_scale:<reach>:<end>`.
+Supported `sweep_ensemble` parameter columns: `run_id`, `manning_scale`, `manning`, `manning:<reach>`, `bed_offset`, `bed_offset:<reach>`, `width_scale`, `width_scale:<reach>`, `inflow_scale`, `boundary_scale:<reach>:<end>`, `lateral_scale`, `source_scale:<name>`.
 
 ## JSON CLI & MCP Server
 

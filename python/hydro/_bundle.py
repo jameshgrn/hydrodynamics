@@ -37,6 +37,15 @@ def save_network(network: Network, directory: str | Path) -> Path:
         pq.write_table(tbl, bundle_dir / f"{name}.parquet")
         row_counts[name] = int(tbl.num_rows)
 
+    for name in ("sources", "source_series"):
+        parquet_path = bundle_dir / f"{name}.parquet"
+        if name in tables:
+            tbl = tables[name]
+            pq.write_table(tbl, parquet_path)
+            row_counts[name] = int(tbl.num_rows)
+        elif parquet_path.exists():
+            parquet_path.unlink()
+
     manifest = {
         "format": BUNDLE_FORMAT,
         "version": BUNDLE_VERSION,
@@ -84,12 +93,16 @@ def load_network(directory: str | Path) -> Network:
             raise FileNotFoundError(f"missing bundle table {parquet_path}")
         tables[name] = pq.read_table(parquet_path)
 
+    sources_path = bundle_dir / "sources.parquet"
+    source_series_path = bundle_dir / "source_series.parquet"
     return Network.from_tables(
         tables["cells"],
         junctions=tables["junctions"],
         boundaries=tables["boundaries"],
         boundary_series=tables["boundary_series"],
         gauges=tables["gauges"],
+        sources=pq.read_table(sources_path) if sources_path.is_file() else None,
+        source_series=pq.read_table(source_series_path) if source_series_path.is_file() else None,
     )
 
 
@@ -229,6 +242,83 @@ def schema_spec() -> dict[str, Any]:
                         "unit": "m",
                         "constraints": "[0, reach_length]",
                     },
+                },
+            },
+            "sources": {
+                "description": "Optional point or reach-distributed pulse/constant lateral inflows or losses.",
+                "columns": {
+                    "name": {"type": "string", "required": False, "constraints": "unique when provided"},
+                    "reach": {"type": "string", "required": True},
+                    "distance_m": {
+                        "type": "float64",
+                        "required": False,
+                        "unit": "m",
+                        "constraints": "[0, reach_length] for point sources; cannot combine with start_m/end_m",
+                    },
+                    "start_m": {
+                        "type": "float64",
+                        "required": False,
+                        "unit": "m",
+                        "default": 0.0,
+                        "constraints": "interval start in [0, end_m)",
+                    },
+                    "end_m": {
+                        "type": "float64",
+                        "required": False,
+                        "unit": "m",
+                        "default": "reach_length",
+                        "constraints": "interval end in (start_m, reach_length]",
+                    },
+                    "per_meter": {
+                        "type": "bool",
+                        "required": False,
+                        "default": False,
+                        "constraints": "false for total m3/s, true for m2/s per meter along interval",
+                    },
+                    "base": {"type": "float64", "required": True, "unit": "m3/s or m2/s"},
+                    "amplitude": {"type": "float64", "required": False, "default": 0.0, "unit": "m3/s or m2/s"},
+                    "start": {"type": "float64", "required": False, "default": 0.0, "unit": "s"},
+                    "duration": {"type": "float64", "required": False, "default": 0.0, "unit": "s"},
+                },
+            },
+            "source_series": {
+                "description": "Optional piecewise-linear time-series lateral inflows or losses.",
+                "columns": {
+                    "name": {"type": "string", "required": False, "constraints": "unique per series when provided"},
+                    "reach": {"type": "string", "required": True},
+                    "distance_m": {
+                        "type": "float64",
+                        "required": False,
+                        "unit": "m",
+                        "constraints": "[0, reach_length] for point sources; cannot combine with start_m/end_m",
+                    },
+                    "start_m": {
+                        "type": "float64",
+                        "required": False,
+                        "unit": "m",
+                        "default": 0.0,
+                        "constraints": "interval start in [0, end_m)",
+                    },
+                    "end_m": {
+                        "type": "float64",
+                        "required": False,
+                        "unit": "m",
+                        "default": "reach_length",
+                        "constraints": "interval end in (start_m, reach_length]",
+                    },
+                    "per_meter": {
+                        "type": "bool",
+                        "required": False,
+                        "default": False,
+                        "constraints": "false for total m3/s, true for m2/s per meter along interval",
+                    },
+                    "time_s": {
+                        "type": "float64",
+                        "required": True,
+                        "unit": "s",
+                        "constraints": "strictly increasing, >= 2 rows per source",
+                    },
+                    "value": {"type": "float64", "required": True, "unit": "m3/s or m2/s"},
                 },
             },
         },

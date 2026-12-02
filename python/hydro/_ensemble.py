@@ -15,6 +15,7 @@ from ._core import (
     CELL_DTYPE,
     DISCHARGE_BOUNDARY,
     JUNCTION_DTYPE,
+    LATERAL_SOURCE_DTYPE,
     LINKS_DTYPE,
     PORT_BIT,
     PORT_DTYPE,
@@ -55,6 +56,8 @@ _COL_BOUNDS: dict[str, tuple[float | None, bool]] = {
     "width_scale": (0.0, True),
     "inflow_scale": (0.0, False),
     "boundary_scale": (0.0, False),
+    "lateral_scale": (0.0, False),
+    "source_scale": (0.0, False),
 }
 
 
@@ -300,6 +303,7 @@ def _pack_cases(cases: Sequence[Case]) -> tuple[Case, list[int], list[int]]:
     ports_parts: list[np.ndarray] = []
     junc_parts: list[np.ndarray] = []
     bound_parts: list[np.ndarray] = []
+    source_parts: list[np.ndarray] = []
     sample_parts: list[np.ndarray] = []
     gauge_parts: list[np.ndarray] = []
 
@@ -331,6 +335,13 @@ def _pack_cases(cases: Sequence[Case]) -> tuple[Case, list[int], list[int]]:
             b_k["first_sample"] = np.where(has_series, b_k["first_sample"] + so, b_k["first_sample"])
             bound_parts.append(b_k)
 
+        if len(case.sources):
+            src_k = case.sources.copy()
+            src_k["cell"] += co
+            has_series = src_k["sample_count"] > 0
+            src_k["first_sample"] = np.where(has_series, src_k["first_sample"] + so, src_k["first_sample"])
+            source_parts.append(src_k)
+
         if len(case.boundary_samples):
             sample_parts.append(case.boundary_samples)
 
@@ -346,6 +357,7 @@ def _pack_cases(cases: Sequence[Case]) -> tuple[Case, list[int], list[int]]:
         boundaries=np.concatenate(bound_parts) if bound_parts else np.empty(0, dtype=BOUNDARY_DTYPE),
         gauges=np.concatenate(gauge_parts) if gauge_parts else np.empty(0, dtype=np.uint32),
         boundary_samples=np.concatenate(sample_parts) if sample_parts else np.empty(0, dtype=BOUNDARY_SAMPLE_DTYPE),
+        sources=np.concatenate(source_parts) if source_parts else np.empty(0, dtype=LATERAL_SOURCE_DTYPE),
     )
     return packed, c_off, g_off
 
@@ -512,6 +524,8 @@ def _clone_network(base: Network) -> Network:
     net._assigned_ports = set(base._assigned_ports)
     net._gauges = list(base._gauges)
     net._gauge_names = set(base._gauge_names)
+    net._lateral_sources = list(getattr(base, "_lateral_sources", ()))
+    net._lateral_names = set(getattr(base, "_lateral_names", ()))
     net._cell_count = base._cell_count
     return net
 
@@ -556,12 +570,14 @@ def sweep_ensemble(
     global_cols: dict[str, np.ndarray] = {}
     reach_cols: dict[tuple[str, str], np.ndarray] = {}
     endpoint_scales: dict[tuple[str, str], np.ndarray] = {}
+    source_scales: dict[str, np.ndarray] = {}
+    lateral_names = getattr(base_network, "_lateral_names", ())
 
     for col, raw_arr in cols.items():
         if col == "run_id":
             run_ids = _as_str_list(raw_arr, "run_id", "parameters")
             continue
-        if col in _COL_BOUNDS and col != "boundary_scale":
+        if col in _COL_BOUNDS and col not in ("boundary_scale", "source_scale"):
             global_cols[col] = _validated_param_array(raw_arr, col, col)
             continue
         if ":" in col:
@@ -585,11 +601,16 @@ def sweep_ensemble(
                     raise ValueError(f"cannot scale wall boundary ({reach!r}, {end!r}) in column {col!r}")
                 endpoint_scales[(reach, end)] = _validated_param_array(raw_arr, col, "boundary_scale")
                 continue
+            if prefix == "source_scale":
+                if rest not in lateral_names:
+                    raise ValueError(f"unknown lateral source {rest!r} in {col!r}")
+                source_scales[rest] = _validated_param_array(raw_arr, col, "source_scale")
+                continue
 
         raise ValueError(
             f"unsupported parameter column {col!r}; expected 'run_id', 'manning_scale', "
             "'manning[:<reach>]', 'bed_offset[:<reach>]', 'width_scale[:<reach>]', "
-            "'inflow_scale', or 'boundary_scale:<reach>:<end>'"
+            "'inflow_scale', 'boundary_scale:<reach>:<end>', 'lateral_scale', or 'source_scale:<name>'"
         )
 
     manning_scale = global_cols.get("manning_scale")
@@ -597,6 +618,7 @@ def sweep_ensemble(
     global_bed_offset = global_cols.get("bed_offset")
     global_width_scale = global_cols.get("width_scale")
     inflow_scale = global_cols.get("inflow_scale")
+    lateral_scale = global_cols.get("lateral_scale")
 
     reach_names = tuple(base_network._reaches)
     networks: list[Network] = []
@@ -657,6 +679,26 @@ def sweep_ensemble(
                         first_s,
                         cnt,
                     )
+
+        if lateral_scale is not None or source_scales:
+            scaled_slots: set[int] = set()
+            for l_idx, spec in enumerate(getattr(net, "_lateral_sources", ())):
+                lat_factor = 1.0
+                if lateral_scale is not None:
+                    lat_factor *= float(lateral_scale[k])
+                if spec.name in source_scales:
+                    lat_factor *= float(source_scales[spec.name][k])
+                if lat_factor != 1.0:
+                    if spec.sample_slot is not None:
+                        if spec.sample_slot not in scaled_slots:
+                            net._boundary_samples[spec.sample_slot]["value"] *= lat_factor
+                            scaled_slots.add(spec.sample_slot)
+                    else:
+                        net._lateral_sources[l_idx] = replace(
+                            spec,
+                            base=spec.base * lat_factor,
+                            amplitude=spec.amplitude * lat_factor,
+                        )
 
         networks.append(net)
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 import os
 from pathlib import Path
@@ -114,8 +114,22 @@ SAMPLE_DTYPE = np.dtype(
     ],
     align=True,
 )
+LATERAL_SOURCE_DTYPE = np.dtype(
+    [
+        ("cell", np.uint32),
+        ("reserved", np.uint32),
+        ("base", np.float64),
+        ("amplitude", np.float64),
+        ("start", np.float64),
+        ("duration", np.float64),
+        ("scale", np.float64),
+        ("first_sample", np.uint32),
+        ("sample_count", np.uint32),
+    ],
+    align=True,
+)
 
-_EXPECTED_ITEMSIZES = (48, 16, 8, 8, 12, 48, 16, 16)
+_EXPECTED_ITEMSIZES = (48, 16, 8, 8, 12, 48, 16, 16, 56)
 _ACTUAL_ITEMSIZES = tuple(
     dt.itemsize
     for dt in (
@@ -127,6 +141,7 @@ _ACTUAL_ITEMSIZES = tuple(
         BOUNDARY_DTYPE,
         BOUNDARY_SAMPLE_DTYPE,
         SAMPLE_DTYPE,
+        LATERAL_SOURCE_DTYPE,
     )
 )
 assert _ACTUAL_ITEMSIZES == _EXPECTED_ITEMSIZES, (
@@ -155,6 +170,8 @@ class _HydroCaseView(ctypes.Structure):
         ("gauge_count", ctypes.c_size_t),
         ("boundary_samples", ctypes.c_void_p),
         ("boundary_sample_count", ctypes.c_size_t),
+        ("sources", ctypes.c_void_p),
+        ("source_count", ctypes.c_size_t),
     ]
 
 
@@ -315,6 +332,7 @@ class Case:
     boundaries: np.ndarray
     gauges: np.ndarray
     boundary_samples: np.ndarray
+    sources: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=LATERAL_SOURCE_DTYPE))
 
     def __post_init__(self) -> None:
         self.cells = _contiguous_1d(self.cells, CELL_DTYPE, "cells")
@@ -325,6 +343,7 @@ class Case:
         self.boundaries = _contiguous_1d(self.boundaries, BOUNDARY_DTYPE, "boundaries")
         self.gauges = _contiguous_1d(self.gauges, np.dtype(np.uint32), "gauges")
         self.boundary_samples = _contiguous_1d(self.boundary_samples, BOUNDARY_SAMPLE_DTYPE, "boundary_samples")
+        self.sources = _contiguous_1d(self.sources, LATERAL_SOURCE_DTYPE, "sources")
 
     def compute_cfl_lengths(self) -> None:
         """Populate `cells['cfl_dx']` from link and junction adjacency."""
@@ -364,6 +383,8 @@ class Case:
             gauge_count=len(self.gauges),
             boundary_samples=_data_ptr(self.boundary_samples),
             boundary_sample_count=len(self.boundary_samples),
+            sources=_data_ptr(self.sources),
+            source_count=len(self.sources),
         )
 
 

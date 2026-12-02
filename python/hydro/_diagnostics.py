@@ -9,12 +9,14 @@ import numpy as np
 
 from ._core import (
     BOUNDARY_SAMPLE_DTYPE,
+    DISCHARGE_BOUNDARY,
     DRY_DEPTH,
     GRAVITY,
     RIGHT_END,
     STAGE_BOUNDARY,
     WALL_BOUNDARY,
 )
+from ._hydraulics import _evaluate_forcing_at
 
 if TYPE_CHECKING:
     from . import Network
@@ -26,6 +28,8 @@ DiagnosticCode = Literal[
     "near_critical_open_port",
     "stage_below_invert",
     "boundary_series_coverage",
+    "lateral_series_coverage",
+    "lateral_excess_withdrawal",
     "steep_bed_step",
     "junction_stage_mismatch",
     "junction_flow_imbalance",
@@ -169,12 +173,19 @@ def inspect_network(network: Network, *, duration: float | None = None) -> tuple
     )
 
     diagnostics: list[Diagnostic] = []
+    port_flux_t0: dict[int, tuple[int, float]] = {}
 
-    for b_idx, (port_id, kind, base, amplitude, _start, _b_dur, first_sample, sample_count) in enumerate(
+    for b_idx, (port_id, kind, base, amplitude, b_start, b_dur, first_sample, sample_count) in enumerate(
         network._boundaries
     ):
         if kind == WALL_BOUNDARY:
+            port_flux_t0[port_id] = (WALL_BOUNDARY, 0.0)
             continue
+        if kind == DISCHARGE_BOUNDARY:
+            port_flux_t0[port_id] = (
+                DISCHARGE_BOUNDARY,
+                _evaluate_forcing_at(base, amplitude, b_start, b_dur, first_sample, sample_count, all_samples, 0.0),
+            )
         cell_idx = int(network._ports[port_id][0])
         reach_name, end_name, dist_m = port_meta[port_id]
         kind_name = "stage" if kind == STAGE_BOUNDARY else "discharge"
@@ -238,6 +249,108 @@ def inspect_network(network: Network, *, duration: float | None = None) -> tuple
                         hint=(f"Extend the boundary time series so times[0] <= 0.0 and times[-1] >= {duration_f:g}."),
                     )
                 )
+
+    lateral_sources = getattr(network, "_lateral_sources", ())
+    if lateral_sources:
+        cell_q_lat_t0 = np.zeros(len(cells), dtype=np.float64)
+        for spec in lateral_sources:
+            if duration_f is not None and spec.sample_count > 0:
+                span = all_samples[spec.first_sample : spec.first_sample + spec.sample_count]
+                t_start = float(span["time"][0])
+                t_end = float(span["time"][-1])
+                if t_start > 0.0 or t_end < duration_f:
+                    diagnostics.append(
+                        Diagnostic(
+                            severity="error",
+                            code="lateral_series_coverage",
+                            reach=spec.reach,
+                            cell_index=int(spec.cells[0]) if spec.cells else None,
+                            distance_m=float(spec.start_m),
+                            message=(
+                                f"Lateral source {spec.name!r} on reach {spec.reach!r} "
+                                f"covers [{t_start:g}, {t_end:g}] s, which does not span "
+                                f"[0, {duration_f:g}] s"
+                            ),
+                            hint=(
+                                f"Extend the lateral time series so times[0] <= 0.0 and times[-1] >= {duration_f:g}."
+                            ),
+                        )
+                    )
+            raw_t0 = _evaluate_forcing_at(
+                spec.base,
+                spec.amplitude,
+                spec.start,
+                spec.duration,
+                spec.first_sample,
+                spec.sample_count,
+                all_samples,
+                0.0,
+            )
+            for c_idx, scale in zip(spec.cells, spec.scales):
+                cell_q_lat_t0[c_idx] += scale * raw_t0
+
+        for reach_name, info in network._reaches.items():
+            sl = slice(info.first, info.first + info.count)
+            r_qlat = cell_q_lat_t0[sl]
+            r_depth = depth[sl]
+            dry_sink = np.flatnonzero((r_qlat < 0.0) & (r_depth <= DRY_DEPTH))
+            if len(dry_sink) > 0:
+                local_i = int(dry_sink[0])
+                c_idx = info.first + local_i
+                diagnostics.append(
+                    Diagnostic(
+                        severity="warning",
+                        code="lateral_excess_withdrawal",
+                        reach=reach_name,
+                        cell_index=c_idx,
+                        distance_m=float(info.centers[local_i]),
+                        message=(
+                            f"Reach {reach_name!r} cell {c_idx} has negative lateral sink "
+                            f"({float(r_qlat[local_i]):.3f} m^3/s) on an initially dry bed "
+                            f"(depth={float(r_depth[local_i]):.6g} m <= {DRY_DEPTH:.0e} m)"
+                        ),
+                        hint=(
+                            "Lateral withdrawal will clamp at dry bed once storage is exhausted; "
+                            "ensure initial water depth or upstream inflow supports the sink."
+                        ),
+                    )
+                )
+                continue
+
+            q_net_t0 = float(np.sum(r_qlat))
+            if q_net_t0 < 0.0:
+                has_inflow = False
+                for port_id, is_left in ((info.left_port, True), (info.right_port, False)):
+                    if port_id in port_flux_t0:
+                        b_kind, b_val = port_flux_t0[port_id]
+                        inflow = (b_val if is_left else -b_val) if b_kind == DISCHARGE_BOUNDARY else 0.0
+                    else:
+                        p_cell = info.first if is_left else info.first + info.count - 1
+                        q_p = float(discharge[p_cell])
+                        inflow = q_p if is_left else -q_p
+                    if inflow > 0.0:
+                        has_inflow = True
+                        break
+                reach_volume = float(np.sum(area[sl] * dx[sl]))
+                if not has_inflow and reach_volume <= abs(q_net_t0) * 60.0:
+                    diagnostics.append(
+                        Diagnostic(
+                            severity="warning",
+                            code="lateral_excess_withdrawal",
+                            reach=reach_name,
+                            cell_index=info.first,
+                            distance_m=0.0,
+                            message=(
+                                f"Reach {reach_name!r} has net lateral withdrawal {q_net_t0:.3f} m^3/s "
+                                f"with zero upstream inflow and initial storage {reach_volume:.3f} m^3 "
+                                f"(<= 60 s of withdrawal)"
+                            ),
+                            hint=(
+                                "Lateral withdrawal will clamp at dry bed once storage is exhausted; "
+                                "increase initial storage, supply upstream inflow, or reduce withdrawal."
+                            ),
+                        )
+                    )
 
     for reach_name, info in network._reaches.items():
         if info.count < 2:

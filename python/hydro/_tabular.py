@@ -170,7 +170,7 @@ def _arrow_table_to_columns(pa_table: pa.Table) -> dict[str, np.ndarray]:
             arr = chunked.cast(pa.float64()).to_numpy(zero_copy_only=False)
         elif pa.types.is_null(dtype):
             arr = np.array([None] * len(chunked), dtype=object)
-        elif pa.types.is_integer(dtype) and chunked.null_count > 0:
+        elif (pa.types.is_integer(dtype) or pa.types.is_boolean(dtype)) and chunked.null_count > 0:
             arr = np.array(chunked.to_pylist(), dtype=object)
         else:
             arr = chunked.to_numpy(zero_copy_only=False)
@@ -260,6 +260,34 @@ def _as_str_list(arr: np.ndarray, col: str, label: str, *, non_empty: bool = Tru
         if non_empty and not text:
             raise ValueError(f"{label} column {col!r} row {i} must be non-empty")
         out.append(text)
+    return out
+
+
+def _as_optional_str_list(arr: np.ndarray, col: str, label: str) -> list[str | None]:
+    out: list[str | None] = []
+    for i, val in enumerate(arr.tolist()):
+        if _is_missing(val):
+            out.append(None)
+            continue
+        if not isinstance(val, (str, np.str_)):
+            raise ValueError(f"{label} column {col!r} row {i} must be str, got {val!r}")
+        text = str(val)
+        if not text:
+            raise ValueError(f"{label} column {col!r} row {i} must be non-empty")
+        out.append(text)
+    return out
+
+
+def _as_optional_bool_list(arr: np.ndarray, col: str, label: str, *, default: bool = False) -> list[bool]:
+    out: list[bool] = []
+    for i, val in enumerate(arr.tolist()):
+        if _is_missing(val):
+            out.append(default)
+            continue
+        if isinstance(val, (bool, np.bool_)):
+            out.append(bool(val))
+            continue
+        raise ValueError(f"{label} column {col!r} row {i} must be boolean, got {val!r}")
     return out
 
 
@@ -504,6 +532,116 @@ def _apply_boundaries(net: Network, boundaries: Any, boundary_series: Any) -> No
         )
 
 
+def _apply_sources(net: Network, sources: Any, source_series: Any) -> None:
+    if sources is not None:
+        cols = _extract_columns(sources, "sources")
+        _require_columns(cols, ("reach", "base"), "sources")
+        n_rows = _row_count(cols)
+        reaches = _as_str_list(cols["reach"], "reach", "sources")
+        bases = _as_float64_array(cols["base"], "base", "sources")
+        names = _as_optional_str_list(cols["name"], "name", "sources") if "name" in cols else [None] * n_rows
+        distances = (
+            _as_optional_float_list(cols["distance_m"], "distance_m", "sources")
+            if "distance_m" in cols
+            else [None] * n_rows
+        )
+        starts_m = (
+            _as_optional_float_list(cols["start_m"], "start_m", "sources") if "start_m" in cols else [None] * n_rows
+        )
+        ends_m = _as_optional_float_list(cols["end_m"], "end_m", "sources") if "end_m" in cols else [None] * n_rows
+        per_meters = (
+            _as_optional_bool_list(cols["per_meter"], "per_meter", "sources")
+            if "per_meter" in cols
+            else [False] * n_rows
+        )
+        amplitudes = (
+            _as_optional_float_list(cols["amplitude"], "amplitude", "sources")
+            if "amplitude" in cols
+            else [0.0] * n_rows
+        )
+        starts = _as_optional_float_list(cols["start"], "start", "sources") if "start" in cols else [0.0] * n_rows
+        durations = (
+            _as_optional_float_list(cols["duration"], "duration", "sources") if "duration" in cols else [0.0] * n_rows
+        )
+        for i in range(n_rows):
+            amp = amplitudes[i]
+            start = starts[i]
+            dur = durations[i]
+            net.add_lateral_pulse(
+                reaches[i],
+                base=float(bases[i]),
+                amplitude=0.0 if amp is None else amp,
+                start=0.0 if start is None else start,
+                duration=0.0 if dur is None else dur,
+                distance_m=distances[i],
+                start_m=starts_m[i],
+                end_m=ends_m[i],
+                per_meter=per_meters[i],
+                name=names[i],
+            )
+
+    if source_series is not None:
+        s_cols = _extract_columns(source_series, "source_series")
+        _require_columns(s_cols, ("reach", "time_s", "value"), "source_series")
+        n_rows = _row_count(s_cols)
+        s_reaches = _as_str_list(s_cols["reach"], "reach", "source_series")
+        s_times = _as_float64_array(s_cols["time_s"], "time_s", "source_series")
+        s_values = _as_float64_array(s_cols["value"], "value", "source_series")
+        s_names = (
+            _as_optional_str_list(s_cols["name"], "name", "source_series") if "name" in s_cols else [None] * n_rows
+        )
+        s_distances = (
+            _as_optional_float_list(s_cols["distance_m"], "distance_m", "source_series")
+            if "distance_m" in s_cols
+            else [None] * n_rows
+        )
+        s_starts_m = (
+            _as_optional_float_list(s_cols["start_m"], "start_m", "source_series")
+            if "start_m" in s_cols
+            else [None] * n_rows
+        )
+        s_ends_m = (
+            _as_optional_float_list(s_cols["end_m"], "end_m", "source_series") if "end_m" in s_cols else [None] * n_rows
+        )
+        s_per_meters = (
+            _as_optional_bool_list(s_cols["per_meter"], "per_meter", "source_series")
+            if "per_meter" in s_cols
+            else [False] * n_rows
+        )
+
+        series_groups: dict[
+            tuple[Any, ...],
+            tuple[str | None, str, float | None, float | None, float | None, bool, list[float], list[float]],
+        ] = {}
+        for i in range(n_rows):
+            row_name = s_names[i]
+            target = (s_reaches[i], s_distances[i], s_starts_m[i], s_ends_m[i], s_per_meters[i])
+            key: tuple[Any, ...] = ("named", row_name) if row_name is not None else ("unnamed", *target)
+            if key not in series_groups:
+                series_groups[key] = (row_name, *target, [], [])
+            else:
+                _, prev_r, prev_d, prev_s, prev_e, prev_pm, _, _ = series_groups[key]
+                if (prev_r, prev_d, prev_s, prev_e, prev_pm) != target:
+                    raise ValueError(f"source_series {row_name!r} has inconsistent target specification")
+            series_groups[key][6].append(float(s_times[i]))
+            series_groups[key][7].append(float(s_values[i]))
+
+        for group_name, reach, distance_m, start_m, end_m, per_meter, times_list, values_list in series_groups.values():
+            t_arr = np.asarray(times_list, dtype=np.float64)
+            v_arr = np.asarray(values_list, dtype=np.float64)
+            order = np.argsort(t_arr, kind="stable")
+            net.add_lateral_series(
+                reach,
+                times=t_arr[order],
+                values=v_arr[order],
+                distance_m=distance_m,
+                start_m=start_m,
+                end_m=end_m,
+                per_meter=per_meter,
+                name=group_name,
+            )
+
+
 def _apply_gauges(net: Network, gauges: Any) -> None:
     cols = _extract_columns(gauges, "gauges")
     has_name = "name" in cols
@@ -529,6 +667,8 @@ def network_from_tables(
     boundaries: Any = None,
     boundary_series: Any = None,
     gauges: Any = None,
+    sources: Any = None,
+    source_series: Any = None,
 ) -> Network:
     """Build a validated `Network` from tabular inputs (dicts, DataFrames, Arrow, DuckDB)."""
     if reaches is not None and junctions is not None:
@@ -603,6 +743,7 @@ def network_from_tables(
         _apply_junctions(net, junctions)
 
     _apply_boundaries(net, boundaries, boundary_series)
+    _apply_sources(net, sources, source_series)
     if gauges is not None:
         _apply_gauges(net, gauges)
 
@@ -740,10 +881,93 @@ def network_to_tables(network: Network) -> dict[str, pa.Table]:
         }
     )
 
-    return {
+    out: dict[str, pa.Table] = {
         "cells": cells_table,
         "junctions": junctions_table,
         "boundaries": boundaries_table,
         "boundary_series": boundary_series_table,
         "gauges": gauges_table,
     }
+    if not network._lateral_sources:
+        return out
+
+    ls_name: list[str] = []
+    ls_reach: list[str] = []
+    ls_dist: list[float | None] = []
+    ls_start_m: list[float | None] = []
+    ls_end_m: list[float | None] = []
+    ls_per_meter: list[bool] = []
+    ls_base: list[float] = []
+    ls_amp: list[float] = []
+    ls_start: list[float] = []
+    ls_dur: list[float] = []
+
+    lss_name: list[str] = []
+    lss_reach: list[str] = []
+    lss_dist: list[float | None] = []
+    lss_start_m: list[float | None] = []
+    lss_end_m: list[float | None] = []
+    lss_per_meter: list[bool] = []
+    lss_time: list[np.ndarray] = []
+    lss_value: list[np.ndarray] = []
+
+    for spec in network._lateral_sources:
+        dist_val: float | None = spec.start_m if spec.is_point else None
+        start_val: float | None = None if spec.is_point else spec.start_m
+        end_val: float | None = None if spec.is_point else spec.end_m
+        if spec.sample_count == 0:
+            ls_name.append(spec.name)
+            ls_reach.append(spec.reach)
+            ls_dist.append(dist_val)
+            ls_start_m.append(start_val)
+            ls_end_m.append(end_val)
+            ls_per_meter.append(spec.per_meter)
+            ls_base.append(spec.base)
+            ls_amp.append(spec.amplitude)
+            ls_start.append(spec.start)
+            ls_dur.append(spec.duration)
+        else:
+            assert all_samples is not None
+            chunk = all_samples[spec.first_sample : spec.first_sample + spec.sample_count]
+            lss_name.extend([spec.name] * spec.sample_count)
+            lss_reach.extend([spec.reach] * spec.sample_count)
+            lss_dist.extend([dist_val] * spec.sample_count)
+            lss_start_m.extend([start_val] * spec.sample_count)
+            lss_end_m.extend([end_val] * spec.sample_count)
+            lss_per_meter.extend([spec.per_meter] * spec.sample_count)
+            lss_time.append(chunk["time"])
+            lss_value.append(chunk["value"])
+
+    out["sources"] = pa.table(
+        {
+            "name": pa.array(ls_name, type=pa.string()),
+            "reach": pa.array(ls_reach, type=pa.string()),
+            "distance_m": pa.array(ls_dist, type=pa.float64()),
+            "start_m": pa.array(ls_start_m, type=pa.float64()),
+            "end_m": pa.array(ls_end_m, type=pa.float64()),
+            "per_meter": pa.array(ls_per_meter, type=pa.bool_()),
+            "base": pa.array(ls_base, type=pa.float64()),
+            "amplitude": pa.array(ls_amp, type=pa.float64()),
+            "start": pa.array(ls_start, type=pa.float64()),
+            "duration": pa.array(ls_dur, type=pa.float64()),
+        }
+    )
+    out["source_series"] = pa.table(
+        {
+            "name": pa.array(lss_name, type=pa.string()),
+            "reach": pa.array(lss_reach, type=pa.string()),
+            "distance_m": pa.array(lss_dist, type=pa.float64()),
+            "start_m": pa.array(lss_start_m, type=pa.float64()),
+            "end_m": pa.array(lss_end_m, type=pa.float64()),
+            "per_meter": pa.array(lss_per_meter, type=pa.bool_()),
+            "time_s": pa.array(
+                np.concatenate(lss_time) if lss_time else np.empty(0, dtype=np.float64),
+                type=pa.float64(),
+            ),
+            "value": pa.array(
+                np.concatenate(lss_value) if lss_value else np.empty(0, dtype=np.float64),
+                type=pa.float64(),
+            ),
+        }
+    )
+    return out
