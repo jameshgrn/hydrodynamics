@@ -57,18 +57,19 @@ con.sql("SELECT gauge, MAX(stage_m) AS crest_m, MAX(froude) AS max_fr FROM res G
 ds = res.to_xarray()  # or res.to_dataframe(), res.to_polars(), res.to_arrow()
 ```
 
-### 2. Tabular / DuckDB / GeoPandas / Parquet Input (`Network.from_tables`)
+### 2. Tabular & Hydrography Input (`Network.from_tables` / `Network.from_hydrography`)
 
-Pass dicts, Pandas/Polars/GeoPandas DataFrames, PyArrow tables, or DuckDB relations:
-- `cells` (required): `reach`, `dx`, `bed`, `width`, `initial_stage` (or `initial_area`), optional `cell_index`, `side_slope`, `manning`, `initial_discharge`.
+Pass dicts, Pandas/Polars/GeoPandas DataFrames, PyArrow tables, or DuckDB relations (with optional `epoch=...` or `timestamp` columns in `boundary_series` / `source_series` so `Result` / `EnsembleResult` carry UTC `timestamps`):
+- `Network.from_hydrography(reaches, max_dx=500.0, ...)`: discretizes 1-row-per-reach tables (`reach`, `width`, `length_m` or metric `LineString` `geometry`, `from_node`/`to_node` or `to_reach`, and `slope` [topologically integrated from `outlet_bed`] or `up_bed`/`dn_bed` or `bed`) and snaps `Point` / `(x, y)` `gauges`, `sources`, and `source_series` onto reach centerlines.
+- `cells` (required for `from_tables`): `reach`, `dx`, `bed`, `width`, `initial_stage` (or `initial_area`), optional `cell_index`, `side_slope`, `manning`, `initial_discharge`.
 - Topology (pass `reaches` **or** explicit `junctions`/`links`):
   - `reaches`: `reach` plus either (`from_node`, `to_node`) or directed `to_reach` (scalar, list, or multi-row edge list; degree-1 external ports, degree-2 cell-to-cell serial links, degree-3 junctions, degree-4+ auto-split into 3-way junctions).
   - `junctions` / `links`: explicit 3-way `junctions` (`reach_1..3`, `end_1..3`) and/or serial `links` (`upstream_reach`, `downstream_reach`, matching `net.add_link(up, dn)`).
 - `boundaries`: `reach`, `end` (`"left"|"right"`), `kind` (`"wall"|"stage"|"discharge"`), optional `base`, `amplitude`, `start`, `duration`.
-- `boundary_series`: `reach`, `end`, `time_s`, `value`, optional `kind`.
+- `boundary_series`: `reach`, `end`, `time_s` (or `timestamp`), `value`, optional `kind`.
 - `sources` (optional): `reach`, `base`, optional `name`, `distance_m` (point) or `start_m`/`end_m` (interval), `per_meter`, `amplitude`, `start`, `duration`.
-- `source_series` (optional): `reach`, `time_s`, `value`, optional `name`, `distance_m`, `start_m`, `end_m`, `per_meter`.
-- `gauges`: `name` (or `gauge`), `reach`, `distance_m`.
+- `source_series` (optional): `reach`, `time_s` (or `timestamp`), `value`, optional `name`, `distance_m`, `start_m`, `end_m`, `per_meter`.
+- `gauges`: `name` (or `gauge`), `reach`, `distance_m` (or `Point` `geometry` / `x`, `y` in `from_hydrography`).
 
 Save/load self-contained Parquet+JSON bundles with `net.save("case_dir")` and `hydro.Network.load("case_dir")`.
 

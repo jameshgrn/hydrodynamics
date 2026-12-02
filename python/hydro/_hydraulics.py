@@ -18,6 +18,7 @@ from ._core import (
     STAGE_BOUNDARY,
     WALL_BOUNDARY,
 )
+from ._time import coerce_t0_seconds
 
 if TYPE_CHECKING:
     from . import Network
@@ -738,9 +739,9 @@ def _solve_discharge_and_stages(
     return q_opt, stages
 
 
-def warm_start_network(network: Network, *, t0: float = 0.0) -> None:
+def warm_start_network(network: Network, *, t0: Any = 0.0) -> None:
     """Compute steady GVF stage and discharge and update `network` initial states in place."""
-    t0_val = float(t0)
+    t0_val = coerce_t0_seconds(t0, getattr(network, "epoch", None))
     if not np.isfinite(t0_val):
         raise ValueError(f"t0 must be finite, got {t0}")
 

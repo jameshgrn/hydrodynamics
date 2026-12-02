@@ -8,6 +8,14 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 
+from ._time import (
+    coerce_series_times,
+    format_epoch_iso,
+    is_datetime_sequence,
+    parse_epoch,
+    parse_timestamp_array,
+)
+
 if TYPE_CHECKING:
     import pandas as pd
     import polars as pl
@@ -36,18 +44,25 @@ def result_to_dict(result: Result) -> dict[str, np.ndarray]:
         time_count,
     )
     beds = np.tile(np.array([s.bed_m for s in stations], dtype=np.float64), time_count)
-    return {
-        "time_s": times,
-        "gauge": gauges,
-        "reach": reaches,
-        "distance_m": distances,
-        "bed_m": beds,
-        "stage_m": np.ascontiguousarray(result.stage, dtype=np.float64).ravel(),
-        "depth_m": np.ascontiguousarray(result.depth, dtype=np.float64).ravel(),
-        "discharge_m3_s": np.ascontiguousarray(result.discharge, dtype=np.float64).ravel(),
-        "velocity_m_s": np.ascontiguousarray(result.velocity, dtype=np.float64).ravel(),
-        "froude": np.ascontiguousarray(result.froude, dtype=np.float64).ravel(),
-    }
+    out: dict[str, np.ndarray] = {}
+    ts = result.timestamps
+    if ts is not None:
+        out["timestamp"] = np.repeat(ts, gauge_count)
+    out.update(
+        {
+            "time_s": times,
+            "gauge": gauges,
+            "reach": reaches,
+            "distance_m": distances,
+            "bed_m": beds,
+            "stage_m": np.ascontiguousarray(result.stage, dtype=np.float64).ravel(),
+            "depth_m": np.ascontiguousarray(result.depth, dtype=np.float64).ravel(),
+            "discharge_m3_s": np.ascontiguousarray(result.discharge, dtype=np.float64).ravel(),
+            "velocity_m_s": np.ascontiguousarray(result.velocity, dtype=np.float64).ravel(),
+            "froude": np.ascontiguousarray(result.froude, dtype=np.float64).ravel(),
+        }
+    )
+    return out
 
 
 def result_to_arrow(result: Result) -> pa.Table:
@@ -60,7 +75,12 @@ def result_to_arrow(result: Result) -> pa.Table:
         np.array([s.location is None for s in result.stations], dtype=bool),
         time_count,
     )
-    schema = pa.schema(
+    fields: list[pa.Field] = []
+    arrays: list[pa.Array] = []
+    if "timestamp" in cols:
+        fields.append(pa.field("timestamp", pa.timestamp("ns", tz="UTC"), nullable=False))
+        arrays.append(pa.array(cols["timestamp"], type=pa.timestamp("ns", tz="UTC")))
+    fields.extend(
         [
             pa.field("time_s", pa.float64(), nullable=False),
             pa.field("gauge", pa.string(), nullable=False),
@@ -72,28 +92,33 @@ def result_to_arrow(result: Result) -> pa.Table:
             pa.field("discharge_m3_s", pa.float64(), nullable=False),
             pa.field("velocity_m_s", pa.float64(), nullable=False),
             pa.field("froude", pa.float64(), nullable=False),
-        ],
-        metadata={
-            "device": result.device,
-            "steps": str(result.steps),
-            "gpu_seconds": repr(result.gpu_seconds),
-            "boundary_volume": repr(result.boundary_volume),
-            "gross_boundary_volume": repr(result.gross_boundary_volume),
-            "volume_residual": repr(result.volume_residual),
-        },
+        ]
     )
-    arrays = [
-        pa.array(cols["time_s"], type=pa.float64()),
-        pa.array(cols["gauge"], type=pa.string()),
-        pa.array(cols["reach"], type=pa.string()),
-        pa.array(cols["distance_m"], type=pa.float64(), mask=dist_null_mask),
-        pa.array(cols["bed_m"], type=pa.float64()),
-        pa.array(cols["stage_m"], type=pa.float64()),
-        pa.array(cols["depth_m"], type=pa.float64()),
-        pa.array(cols["discharge_m3_s"], type=pa.float64()),
-        pa.array(cols["velocity_m_s"], type=pa.float64()),
-        pa.array(cols["froude"], type=pa.float64()),
-    ]
+    metadata = {
+        "device": result.device,
+        "steps": str(result.steps),
+        "gpu_seconds": repr(result.gpu_seconds),
+        "boundary_volume": repr(result.boundary_volume),
+        "gross_boundary_volume": repr(result.gross_boundary_volume),
+        "volume_residual": repr(result.volume_residual),
+    }
+    if result.epoch is not None:
+        metadata["epoch"] = format_epoch_iso(result.epoch)
+    schema = pa.schema(fields, metadata=metadata)
+    arrays.extend(
+        [
+            pa.array(cols["time_s"], type=pa.float64()),
+            pa.array(cols["gauge"], type=pa.string()),
+            pa.array(cols["reach"], type=pa.string()),
+            pa.array(cols["distance_m"], type=pa.float64(), mask=dist_null_mask),
+            pa.array(cols["bed_m"], type=pa.float64()),
+            pa.array(cols["stage_m"], type=pa.float64()),
+            pa.array(cols["depth_m"], type=pa.float64()),
+            pa.array(cols["discharge_m3_s"], type=pa.float64()),
+            pa.array(cols["velocity_m_s"], type=pa.float64()),
+            pa.array(cols["froude"], type=pa.float64()),
+        ]
+    )
     return pa.Table.from_arrays(arrays, schema=schema)
 
 
@@ -126,6 +151,9 @@ def result_to_xarray(result: Result) -> xr.Dataset:
         "width_m": ("gauge", np.array([s.width_m for s in stations], dtype=np.float64), {"units": "m"}),
         "side_slope": ("gauge", np.array([s.side_slope for s in stations], dtype=np.float64)),
     }
+    ts = result.timestamps
+    if ts is not None:
+        coords["timestamp"] = ("time", ts)
     if any(s.location is not None for s in stations):
         coords["reach"] = (
             "gauge",
@@ -139,6 +167,16 @@ def result_to_xarray(result: Result) -> xr.Dataset:
             ),
             {"units": "m"},
         )
+    attrs: dict[str, Any] = {
+        "device": result.device,
+        "steps": result.steps,
+        "gpu_seconds": result.gpu_seconds,
+        "boundary_volume": result.boundary_volume,
+        "gross_boundary_volume": result.gross_boundary_volume,
+        "volume_residual": result.volume_residual,
+    }
+    if result.epoch is not None:
+        attrs["epoch"] = format_epoch_iso(result.epoch)
     return xr.Dataset(
         data_vars={
             "stage": (("time", "gauge"), result.stage, {"units": "m"}),
@@ -148,14 +186,7 @@ def result_to_xarray(result: Result) -> xr.Dataset:
             "froude": (("time", "gauge"), result.froude, {"units": "1"}),
         },
         coords=coords,
-        attrs={
-            "device": result.device,
-            "steps": result.steps,
-            "gpu_seconds": result.gpu_seconds,
-            "boundary_volume": result.boundary_volume,
-            "gross_boundary_volume": result.gross_boundary_volume,
-            "volume_residual": result.volume_residual,
-        },
+        attrs=attrs,
     )
 
 
@@ -167,6 +198,8 @@ def _arrow_table_to_columns(pa_table: pa.Table) -> dict[str, np.ndarray]:
         dtype = chunked.type
         if pa.types.is_string(dtype) or pa.types.is_large_string(dtype) or pa.types.is_string_view(dtype):
             arr = np.array(chunked.to_pylist(), dtype=object)
+        elif pa.types.is_timestamp(dtype):
+            arr = chunked.cast(pa.timestamp("ns")).to_numpy(zero_copy_only=False)
         elif pa.types.is_decimal(dtype):
             arr = chunked.cast(pa.float64()).to_numpy(zero_copy_only=False)
         elif pa.types.is_null(dtype):
@@ -618,6 +651,76 @@ def _apply_junctions(net: Network, junctions: Any) -> None:
         net.add_junction(r1[i], e1[i], r2[i], e2[i], r3[i], e3[i])
 
 
+def _extract_series_time_seconds(cols: dict[str, np.ndarray], epoch: np.datetime64 | None, label: str) -> np.ndarray:
+    has_time_s = "time_s" in cols
+    has_ts = "timestamp" in cols
+    if has_time_s == has_ts:
+        raise ValueError(f"{label} table must contain exactly one of 'time_s' or 'timestamp'")
+    if has_ts:
+        raw_ts = cols["timestamp"]
+        if len(raw_ts) == 0:
+            return np.empty(0, dtype=np.float64)
+        if not is_datetime_sequence(raw_ts):
+            raise ValueError(f"{label} column 'timestamp' must contain datetime or ISO-8601 values")
+        return coerce_series_times(raw_ts, epoch, label=f"{label}.timestamp")
+    raw_t = cols["time_s"]
+    if len(raw_t) > 0 and is_datetime_sequence(raw_t):
+        return coerce_series_times(raw_t, epoch, label=f"{label}.time_s")
+    return _as_float64_array(raw_t, "time_s", label)
+
+
+def _series_table_group_min_timestamps(table: Any, label: str, group_keys: tuple[str, ...]) -> list[np.datetime64]:
+    cols = _extract_columns(table, label)
+    has_time_s = "time_s" in cols
+    has_ts = "timestamp" in cols
+    if has_time_s == has_ts:
+        raise ValueError(f"{label} table must contain exactly one of 'time_s' or 'timestamp'")
+    col_name = "timestamp" if has_ts else "time_s"
+    raw_vals = cols[col_name]
+    if len(raw_vals) == 0:
+        return []
+    if not is_datetime_sequence(raw_vals):
+        if has_ts:
+            raise ValueError(f"{label} column 'timestamp' must contain datetime or ISO-8601 values")
+        return []
+    ts_ns = parse_timestamp_array(raw_vals, label=f"{label}.{col_name}")
+    groups: dict[tuple[Any, ...], np.datetime64] = {}
+    for i in range(len(ts_ns)):
+        key = tuple(cols[k][i] if k in cols else None for k in group_keys)
+        val = np.datetime64(ts_ns[i], "ns")
+        if key not in groups or val < groups[key]:
+            groups[key] = val
+    return list(groups.values())
+
+
+def _resolve_table_epoch(
+    epoch: Any,
+    primary_table: Any,
+    boundary_series: Any,
+    source_series: Any,
+) -> np.datetime64 | None:
+    if epoch is not None:
+        return parse_epoch(epoch)
+    meta = getattr(getattr(primary_table, "schema", None), "metadata", None)
+    if meta and b"epoch" in meta:
+        return parse_epoch(meta[b"epoch"].decode("utf-8"))
+
+    mins: list[np.datetime64] = []
+    if boundary_series is not None:
+        mins.extend(_series_table_group_min_timestamps(boundary_series, "boundary_series", ("reach", "end")))
+    if source_series is not None:
+        mins.extend(
+            _series_table_group_min_timestamps(
+                source_series,
+                "source_series",
+                ("name", "reach", "distance_m", "start_m", "end_m"),
+            )
+        )
+    if mins:
+        return max(mins)
+    return None
+
+
 def _apply_boundaries(net: Network, boundaries: Any, boundary_series: Any) -> None:
     boundary_rows: dict[tuple[str, ReachEnd], tuple[str, float | None, float, float, float]] = {}
     if boundaries is not None:
@@ -662,11 +765,11 @@ def _apply_boundaries(net: Network, boundaries: Any, boundary_series: Any) -> No
     series_groups: dict[tuple[str, ReachEnd], tuple[str | None, list[float], list[float]]] = {}
     if boundary_series is not None:
         s_cols = _extract_columns(boundary_series, "boundary_series")
-        _require_columns(s_cols, ("reach", "end", "time_s", "value"), "boundary_series")
+        _require_columns(s_cols, ("reach", "end", "value"), "boundary_series")
         n_rows = _row_count(s_cols)
         s_reaches = _as_str_list(s_cols["reach"], "reach", "boundary_series")
         s_ends = _as_reach_end_list(s_cols["end"], "end", "boundary_series")
-        s_times = _as_float64_array(s_cols["time_s"], "time_s", "boundary_series")
+        s_times = _extract_series_time_seconds(s_cols, net.epoch, "boundary_series")
         s_values = _as_float64_array(s_cols["value"], "value", "boundary_series")
         s_kinds = _as_str_list(s_cols["kind"], "kind", "boundary_series") if "kind" in s_cols else None
         for i in range(n_rows):
@@ -789,10 +892,10 @@ def _apply_sources(net: Network, sources: Any, source_series: Any) -> None:
 
     if source_series is not None:
         s_cols = _extract_columns(source_series, "source_series")
-        _require_columns(s_cols, ("reach", "time_s", "value"), "source_series")
+        _require_columns(s_cols, ("reach", "value"), "source_series")
         n_rows = _row_count(s_cols)
         s_reaches = _as_str_list(s_cols["reach"], "reach", "source_series")
-        s_times = _as_float64_array(s_cols["time_s"], "time_s", "source_series")
+        s_times = _extract_series_time_seconds(s_cols, net.epoch, "source_series")
         s_values = _as_float64_array(s_cols["value"], "value", "source_series")
         s_names = (
             _as_optional_str_list(s_cols["name"], "name", "source_series") if "name" in s_cols else [None] * n_rows
@@ -877,10 +980,13 @@ def network_from_tables(
     gauges: Any = None,
     sources: Any = None,
     source_series: Any = None,
+    epoch: Any = None,
 ) -> Network:
     """Build a validated `Network` from tabular inputs (dicts, DataFrames, Arrow, DuckDB)."""
     if reaches is not None and (junctions is not None or links is not None):
         raise ValueError("specify either reaches (node/pointer topology) or explicit junctions/links, not both")
+
+    resolved_epoch = _resolve_table_epoch(epoch, cells, boundary_series, source_series)
 
     cell_cols = _extract_columns(cells, "cells")
     _require_columns(cell_cols, ("reach", "dx", "bed", "width"), "cells")
@@ -930,7 +1036,7 @@ def network_from_tables(
                 prev_reach = r
             reach_rows[r].append(i)
 
-    net = cls()
+    net = cls(epoch=resolved_epoch)
     for r, idxs in reach_rows.items():
         sl = np.asarray(idxs, dtype=np.intp)
         net.add_reach(
@@ -1010,6 +1116,8 @@ def network_to_tables(network: Network) -> dict[str, pa.Table]:
             "initial_discharge": pa.array(init_arr["discharge"], type=pa.float64()),
         }
     )
+    if network.epoch is not None:
+        cells_table = cells_table.replace_schema_metadata({"epoch": format_epoch_iso(network.epoch)})
 
     j_r1, j_e1, j_r2, j_e2, j_r3, j_e3 = [], [], [], [], [], []
     for p1, p2, p3 in network._junctions:

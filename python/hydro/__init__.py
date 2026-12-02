@@ -41,6 +41,7 @@ from ._core import (
 from ._diagnostics import Diagnostic, inspect_network
 from ._ensemble import EnsembleResult, solve_ensemble, sweep_ensemble
 from ._hydraulics import FittedSection, fit_transect, transect_properties, warm_start_network
+from ._time import coerce_duration_seconds, coerce_series_times, parse_epoch
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -147,7 +148,8 @@ def _lerp_gauge_series(
 class Network:
     """Builder for multi-reach river networks with junctions, boundaries, and gauges."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, epoch: Any = None) -> None:
+        self.epoch: np.datetime64 | None = parse_epoch(epoch) if epoch is not None else None
         self._reaches: dict[str, _ReachInfo] = {}
         self._cells: list[np.ndarray] = []
         self._initial: list[np.ndarray] = []
@@ -400,7 +402,7 @@ class Network:
     ) -> None:
         """Attach a piecewise-linear time-series boundary condition at a reach endpoint."""
         kind_id = self._boundary_kind_id(kind)
-        t_arr = np.asarray(times, dtype=np.float64)
+        t_arr = coerce_series_times(times, self.epoch, label="boundary times")
         v_arr = np.asarray(values, dtype=np.float64)
         if t_arr.ndim != 1 or v_arr.ndim != 1 or t_arr.shape != v_arr.shape:
             raise ValueError("boundary times and values must be 1D arrays of equal length")
@@ -553,7 +555,7 @@ class Network:
         name: str | None = None,
     ) -> str:
         """Attach a piecewise-linear time-series lateral inflow or loss along `reach`."""
-        t_arr = np.asarray(times, dtype=np.float64)
+        t_arr = coerce_series_times(times, self.epoch, label="lateral series times")
         v_arr = np.asarray(values, dtype=np.float64)
         if t_arr.ndim != 1 or v_arr.ndim != 1 or t_arr.shape != v_arr.shape:
             raise ValueError("lateral series times and values must be 1D arrays of equal length")
@@ -701,6 +703,7 @@ class Network:
         gauges: Any = None,
         sources: Any = None,
         source_series: Any = None,
+        epoch: Any = None,
     ) -> Network:
         """Build a `Network` from dicts, DataFrames, GeoDataFrames, Arrow tables, or DuckDB relations."""
         from ._tabular import network_from_tables
@@ -716,6 +719,43 @@ class Network:
             gauges=gauges,
             sources=sources,
             source_series=source_series,
+            epoch=epoch,
+        )
+
+    @classmethod
+    def from_hydrography(
+        cls,
+        reaches: Any,
+        *,
+        max_dx: float = 500.0,
+        outlet_bed: float = 0.0,
+        default_manning: float = 0.03,
+        default_initial_depth: float = 1.0,
+        boundaries: Any = None,
+        boundary_series: Any = None,
+        gauges: Any = None,
+        sources: Any = None,
+        source_series: Any = None,
+        max_snap_distance_m: float | None = None,
+        epoch: Any = None,
+    ) -> Network:
+        """Discretize a 1-row-per-reach hydrography table or GeoDataFrame into a finite-volume `Network`."""
+        from ._hydrography import network_from_hydrography
+
+        return network_from_hydrography(
+            cls,
+            reaches,
+            max_dx=max_dx,
+            outlet_bed=outlet_bed,
+            default_manning=default_manning,
+            default_initial_depth=default_initial_depth,
+            boundaries=boundaries,
+            boundary_series=boundary_series,
+            gauges=gauges,
+            sources=sources,
+            source_series=source_series,
+            max_snap_distance_m=max_snap_distance_m,
+            epoch=epoch,
         )
 
     def to_tables(self) -> dict[str, pa.Table]:
@@ -724,11 +764,11 @@ class Network:
 
         return network_to_tables(self)
 
-    def inspect(self, *, duration: float | None = None) -> tuple[Diagnostic, ...]:
+    def inspect(self, *, duration: Any = None) -> tuple[Diagnostic, ...]:
         """Run pre-flight hydraulic and topology checks on this `Network`."""
         return inspect_network(self, duration=duration)
 
-    def warm_start(self, *, t0: float = 0.0) -> None:
+    def warm_start(self, *, t0: Any = 0.0) -> None:
         """Compute steady 1D gradually varied flow initial conditions in place."""
         warm_start_network(self, t0=t0)
 
@@ -831,8 +871,8 @@ class Network:
     def solve(
         self,
         *,
-        duration: float,
-        sample_interval: float,
+        duration: Any,
+        sample_interval: Any,
         max_step: float = 180.0,
         cfl: float = 0.45,
         backend: Backend = "auto",
@@ -843,10 +883,12 @@ class Network:
     ) -> Result:
         """Assemble the case, run the C solver in memory, and interpolate spatial gauges."""
         case = self.to_case()
+        dur_s = coerce_duration_seconds(duration, name="duration")
+        interval_s = coerce_duration_seconds(sample_interval, name="sample_interval")
         raw = solve(
             case,
-            duration=duration,
-            sample_interval=sample_interval,
+            duration=dur_s,
+            sample_interval=interval_s,
             max_step=max_step,
             cfl=cfl,
             backend=backend,
@@ -890,11 +932,11 @@ class Network:
             for g in self._gauges
         )
         if not self._gauges:
-            return replace(raw, stations=stations)
+            return replace(raw, stations=stations, epoch=self.epoch)
 
         has_interpolation = any(g.right_cell is not None for g in self._gauges)
         if not has_interpolation:
-            return replace(raw, stations=stations)
+            return replace(raw, stations=stations, epoch=self.epoch)
 
         left_idx = np.empty(len(self._gauges), dtype=np.intp)
         right_idx = np.empty(len(self._gauges), dtype=np.intp)
@@ -913,4 +955,4 @@ class Network:
 
         stage = _lerp_gauge_series(raw.stage, left_idx, right_idx, weights)
         discharge = _lerp_gauge_series(raw.discharge, left_idx, right_idx, weights)
-        return replace(raw, stage=stage, discharge=discharge, stations=stations)
+        return replace(raw, stage=stage, discharge=discharge, stations=stations, epoch=self.epoch)
