@@ -539,43 +539,100 @@ def _integrate_reach(
     return stages, z_far_port
 
 
-def _solve_network_stages(
+def _build_spanning_plan(
+    reach_nodes: list[tuple[int, int]],
+    stage_seeds: dict[int, float],
+    discharges: np.ndarray,
+    reach_qlats: list[np.ndarray],
+) -> tuple[list[tuple[int, int, int, int]], list[int]]:
+    adjacency: dict[int, list[tuple[int, int, int]]] = {}
+    all_nodes: set[int] = set()
+    for r_idx, (n_left, n_right) in enumerate(reach_nodes):
+        all_nodes.add(n_left)
+        all_nodes.add(n_right)
+        adjacency.setdefault(n_left, []).append((r_idx, LEFT_END, n_right))
+        adjacency.setdefault(n_right, []).append((r_idx, RIGHT_END, n_left))
+
+    visited_nodes: set[int] = set(stage_seeds)
+    tree_reaches: set[int] = set()
+    tree_steps: list[tuple[int, int, int, int]] = []
+    frontier: deque[tuple[int, int, int, int]] = deque()
+
+    def push_incident(node: int) -> None:
+        incident = adjacency.get(node, ())
+        up_steps: list[tuple[int, int, int, int]] = []
+        dn_steps: list[tuple[int, int, int, int]] = []
+        for r_idx, from_end, other_node in incident:
+            if r_idx in tree_reaches or other_node in visited_nodes:
+                continue
+            q_mid = float(discharges[r_idx]) + 0.5 * float(np.sum(reach_qlats[r_idx]))
+            going_up = (from_end == RIGHT_END and q_mid >= 0.0) or (from_end == LEFT_END and q_mid < 0.0)
+            step_item = (r_idx, from_end, node, other_node)
+            if going_up:
+                up_steps.append(step_item)
+            else:
+                dn_steps.append(step_item)
+        for step_item in reversed(up_steps):
+            frontier.appendleft(step_item)
+        for step_item in dn_steps:
+            frontier.append(step_item)
+
+    for seed_node in sorted(stage_seeds):
+        push_incident(seed_node)
+
+    while frontier:
+        r_idx, from_end, u_node, v_node = frontier.popleft()
+        if r_idx in tree_reaches or v_node in visited_nodes:
+            continue
+        visited_nodes.add(v_node)
+        tree_reaches.add(r_idx)
+        tree_steps.append((r_idx, from_end, u_node, v_node))
+        push_incident(v_node)
+
+    if visited_nodes != all_nodes:
+        raise ValueError("warm_start could not reach every reach from stage boundaries")
+
+    chords = [r_idx for r_idx in range(len(reach_nodes)) if r_idx not in tree_reaches]
+    return tree_steps, chords
+
+
+def _evaluate_spanning_plan(
+    tree_steps: list[tuple[int, int, int, int]],
+    chords: list[int],
     reach_cells: list[np.ndarray],
     reach_nodes: list[tuple[int, int]],
     stage_seeds: dict[int, float],
     discharges: np.ndarray,
     reach_qlats: list[np.ndarray],
-) -> tuple[list[np.ndarray], list[float]]:
+) -> tuple[list[np.ndarray], np.ndarray]:
     node_stage: dict[int, float] = dict(stage_seeds)
-    adjacency: dict[int, list[tuple[int, int, int]]] = {}
-    for r_idx, (n_left, n_right) in enumerate(reach_nodes):
-        adjacency.setdefault(n_left, []).append((r_idx, LEFT_END, n_right))
-        adjacency.setdefault(n_right, []).append((r_idx, RIGHT_END, n_left))
-
     reach_stages: list[np.ndarray | None] = [None] * len(reach_cells)
-    mismatches: list[float] = []
-    queue: deque[int] = deque(stage_seeds)
 
-    while queue:
-        node = queue.popleft()
-        z_node = node_stage[node]
-        for r_idx, from_end, other_node in adjacency.get(node, ()):
-            if reach_stages[r_idx] is not None:
-                continue
-            stages, z_other = _integrate_reach(
-                reach_cells[r_idx], from_end, z_node, float(discharges[r_idx]), reach_qlats[r_idx]
+    for r_idx, from_end, u_node, v_node in tree_steps:
+        stages, z_v = _integrate_reach(
+            reach_cells[r_idx], from_end, node_stage[u_node], float(discharges[r_idx]), reach_qlats[r_idx]
+        )
+        reach_stages[r_idx] = stages
+        node_stage[v_node] = z_v
+
+    residuals = np.empty(len(chords), dtype=np.float64)
+    for m, r_idx in enumerate(chords):
+        n_left, n_right = reach_nodes[r_idx]
+        q_left = float(discharges[r_idx])
+        q_mid = q_left + 0.5 * float(np.sum(reach_qlats[r_idx]))
+        if q_mid >= 0.0:
+            stages, z_left_pred = _integrate_reach(
+                reach_cells[r_idx], RIGHT_END, node_stage[n_right], q_left, reach_qlats[r_idx]
             )
-            reach_stages[r_idx] = stages
-            if other_node in node_stage:
-                mismatches.append(z_other - node_stage[other_node])
-            else:
-                node_stage[other_node] = z_other
-                queue.append(other_node)
+            residuals[m] = z_left_pred - node_stage[n_left]
+        else:
+            stages, z_right_pred = _integrate_reach(
+                reach_cells[r_idx], LEFT_END, node_stage[n_left], q_left, reach_qlats[r_idx]
+            )
+            residuals[m] = node_stage[n_right] - z_right_pred
+        reach_stages[r_idx] = stages
 
-    if any(s is None for s in reach_stages):
-        raise ValueError("warm_start could not reach every reach from stage boundaries")
-
-    return [s for s in reach_stages if s is not None], mismatches
+    return [s for s in reach_stages if s is not None], residuals
 
 
 def _solve_discharge_and_stages(
@@ -601,53 +658,84 @@ def _solve_discharge_and_stages(
         if res > 1e-6 * scale:
             raise ValueError(f"inconsistent steady discharge boundaries (residual {res:.3e})")
 
-    if rank == n_reaches:
-        stages, _ = _solve_network_stages(reach_cells, reach_nodes, stage_seeds, q_part, reach_qlats)
+    tree_steps, chords = _build_spanning_plan(reach_nodes, stage_seeds, q_part, reach_qlats)
+    nullity = n_reaches - rank
+    if nullity == 0:
+        stages, _ = _evaluate_spanning_plan(
+            tree_steps, chords, reach_cells, reach_nodes, stage_seeds, q_part, reach_qlats
+        )
         return q_part, stages
 
-    if rank != n_reaches - 1:
-        raise ValueError(f"underdetermined steady discharge network: rank {rank} < {n_reaches - 1}")
+    null_basis = vt[rank:]
+    if len(chords) != nullity:
+        raise ValueError(f"steady stage closure count ({len(chords)}) does not match discharge nullity ({nullity})")
 
-    null_vec = vt[-1]
+    def solve_with_plan(
+        plan_tree: list[tuple[int, int, int, int]],
+        plan_chords: list[int],
+        alpha_init: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        def residual_vec(alpha: np.ndarray) -> np.ndarray:
+            q_trial = q_part + null_basis.T @ alpha
+            _, mismatch = _evaluate_spanning_plan(
+                plan_tree, plan_chords, reach_cells, reach_nodes, stage_seeds, q_trial, reach_qlats
+            )
+            return mismatch
 
-    def loop_residual(alpha: float) -> float:
-        q_trial = q_part + alpha * null_vec
-        _, mismatches = _solve_network_stages(reach_cells, reach_nodes, stage_seeds, q_trial, reach_qlats)
-        if not mismatches:
-            raise ValueError("expected a loop or multi-stage closure constraint, found none")
-        return mismatches[0]
+        r0 = residual_vec(alpha_init)
+        if float(np.max(np.abs(r0))) <= 1e-10:
+            return alpha_init, r0
 
-    q_scale = max(1.0, float(np.max(np.abs(q_part))), float(np.max(np.abs(b_eq))) if len(b_eq) else 1.0)
-    candidates = [0.0]
-    for r_idx in range(n_reaches):
-        if abs(float(null_vec[r_idx])) > 1e-12:
-            candidates.append(float(-q_part[r_idx] / null_vec[r_idx]))
-    step = 0.05 * q_scale
-    for _ in range(12):
-        candidates.extend((-step, step))
-        step *= 2.0
+        fit = least_squares(
+            residual_vec,
+            alpha_init,
+            method="trf",
+            x_scale="jac",
+            ftol=1e-11,
+            xtol=1e-11,
+            gtol=1e-11,
+            max_nfev=250 * (nullity + 1),
+        )
+        alpha_best = np.asarray(fit.x, dtype=np.float64)
+        r_best = np.asarray(fit.fun, dtype=np.float64)
 
-    evaluated = sorted({c: loop_residual(c) for c in candidates}.items())
-    alpha_opt: float | None = None
-    for c_val, r_val in evaluated:
-        if abs(r_val) <= 1e-10:
-            alpha_opt = c_val
-            break
-    if alpha_opt is None:
-        for (a0, r0), (a1, r1) in zip(evaluated[:-1], evaluated[1:]):
-            if r0 * r1 <= 0.0:
-                alpha_opt = float(brentq(loop_residual, a0, a1, xtol=1e-10, rtol=1e-12))
-                break
+        if nullity == 1 and float(np.max(np.abs(r_best))) > 1e-8:
+            q_scale = max(1.0, float(np.max(np.abs(q_part))), float(np.max(np.abs(b_eq))) if len(b_eq) else 1.0)
+            null_vec = null_basis[0]
+            candidates = [0.0, float(alpha_best[0])]
+            for r_idx in range(n_reaches):
+                if abs(float(null_vec[r_idx])) > 1e-12:
+                    candidates.append(float(-q_part[r_idx] / null_vec[r_idx]))
+            step = 0.05 * q_scale
+            for _ in range(14):
+                candidates.extend((-step, step))
+                step *= 2.0
+            evaluated = sorted({c: float(residual_vec(np.array([c]))[0]) for c in candidates}.items())
+            for (a0, v0), (a1, v1) in zip(evaluated[:-1], evaluated[1:]):
+                if v0 * v1 <= 0.0:
+                    root = float(
+                        brentq(lambda c: float(residual_vec(np.array([c]))[0]), a0, a1, xtol=1e-10, rtol=1e-12)
+                    )
+                    alpha_best = np.array([root], dtype=np.float64)
+                    r_best = residual_vec(alpha_best)
+                    break
 
-    if alpha_opt is None:
-        fit = least_squares(lambda x: np.array([loop_residual(float(x[0]))]), np.array([0.0]), ftol=1e-10, xtol=1e-10)
-        alpha_opt = float(fit.x[0])
-        if abs(loop_residual(alpha_opt)) > 1e-3:
-            raise ValueError("steady loop stage closure failed to converge")
+        return alpha_best, r_best
 
-    q_final = q_part + alpha_opt * null_vec
-    stages, _ = _solve_network_stages(reach_cells, reach_nodes, stage_seeds, q_final, reach_qlats)
-    return q_final, stages
+    alpha_opt, res_opt = solve_with_plan(tree_steps, chords, np.zeros(nullity, dtype=np.float64))
+    q_opt = q_part + null_basis.T @ alpha_opt
+    refined_tree, refined_chords = _build_spanning_plan(reach_nodes, stage_seeds, q_opt, reach_qlats)
+    if refined_tree != tree_steps:
+        alpha_opt, res_opt = solve_with_plan(refined_tree, refined_chords, alpha_opt)
+        q_opt = q_part + null_basis.T @ alpha_opt
+        tree_steps, chords = refined_tree, refined_chords
+
+    max_res = float(np.max(np.abs(res_opt)))
+    if max_res > 1e-3:
+        raise ValueError(f"steady network stage closure failed to converge (max residual {max_res:.3e} m)")
+
+    stages, _ = _evaluate_spanning_plan(tree_steps, chords, reach_cells, reach_nodes, stage_seeds, q_opt, reach_qlats)
+    return q_opt, stages
 
 
 def warm_start_network(network: Network, *, t0: float = 0.0) -> None:
@@ -699,6 +787,10 @@ def warm_start_network(network: Network, *, t0: float = 0.0) -> None:
         port_to_node[p2] = next_node
         port_to_node[p3] = next_node
         next_node += 1
+    for up_name, dn_name in getattr(network, "_serial_links", ()):
+        port_to_node[network._reaches[up_name].right_port] = next_node
+        port_to_node[network._reaches[dn_name].left_port] = next_node
+        next_node += 1
 
     stage_seeds: dict[int, float] = {}
     rows: list[np.ndarray] = []
@@ -737,6 +829,15 @@ def warm_start_network(network: Network, *, t0: float = 0.0) -> None:
                 row[r_idx] -= 1.0
         rows.append(row)
         rhs.append(j_rhs)
+
+    for up_name, dn_name in getattr(network, "_serial_links", ()):
+        up_idx, _ = port_to_reach[network._reaches[up_name].right_port]
+        dn_idx, _ = port_to_reach[network._reaches[dn_name].left_port]
+        row = np.zeros(n_reaches, dtype=np.float64)
+        row[up_idx] += 1.0
+        row[dn_idx] -= 1.0
+        rows.append(row)
+        rhs.append(-float(q_lat_total[up_idx]))
 
     a_eq = np.vstack(rows) if rows else np.empty((0, n_reaches), dtype=np.float64)
     b_eq = np.asarray(rhs, dtype=np.float64)
