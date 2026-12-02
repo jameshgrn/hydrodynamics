@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -289,7 +290,7 @@ def test_lateral_ensemble_sweep_and_metal_parity() -> None:
         )
     except RuntimeError as exc:
         if "no Metal device available" in str(exc):
-            pytest.skip("no Metal device available")  # ty: ignore[invalid-argument-type, too-many-positional-arguments]
+            cast(Any, pytest.skip)("no Metal device available")
         raise
 
     assert metal_ens.total_volume_residual < 1e-5

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 import duckdb
 import numpy as np
 import polars as pl
@@ -374,7 +376,7 @@ def test_metal_ensemble_parity() -> None:
         )
     except RuntimeError as exc:
         if "no Metal device available" in str(exc):
-            pytest.skip("no Metal device available")  # ty: ignore[invalid-argument-type, too-many-positional-arguments]
+            cast(Any, pytest.skip)("no Metal device available")
         raise
 
     assert metal_ens.device

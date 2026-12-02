@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
+from typing import Literal
 
 import numpy as np
 import pytest
@@ -105,7 +106,7 @@ def test_dry_open_port_and_wall_exemption() -> None:
     }
 
     with pytest.raises(FrozenInstanceError):
-        diag.severity = "warning"  # type: ignore[misc]
+        setattr(diag, "severity", "warning")
 
 
 def test_supercritical_and_near_critical_open_ports() -> None:
@@ -229,7 +230,10 @@ def test_junction_dry_open_port() -> None:
 
 @pytest.mark.parametrize("backend", ["cpu", "cpu-fp32"])
 @pytest.mark.parametrize("scheme", ["first", "second"])
-def test_runtime_cpu_flux_failure_pinpointing(backend: str, scheme: str) -> None:
+def test_runtime_cpu_flux_failure_pinpointing(
+    backend: Literal["cpu", "cpu-fp32"],
+    scheme: Literal["first", "second"],
+) -> None:
     dry = hydro.Network()
     dry.add_reach("r", dx=50.0, bed=0.0, width=1.0, initial_area=[0.0, 2.0, 2.0, 2.0])
     dry.add_pulse_boundary("r", "left", "stage", base=2.0)
@@ -239,8 +243,8 @@ def test_runtime_cpu_flux_failure_pinpointing(backend: str, scheme: str) -> None
         dry.solve(
             duration=60.0,
             sample_interval=30.0,
-            backend=backend,  # type: ignore[arg-type]
-            scheme=scheme,  # type: ignore[arg-type]
+            backend=backend,
+            scheme=scheme,
         )
     dry_msg = str(dry_exc.value)
     assert "CPU solver found an unsupported or nonfinite boundary or junction flux" in dry_msg
@@ -257,8 +261,8 @@ def test_runtime_cpu_flux_failure_pinpointing(backend: str, scheme: str) -> None
         sup.solve(
             duration=60.0,
             sample_interval=30.0,
-            backend=backend,  # type: ignore[arg-type]
-            scheme=scheme,  # type: ignore[arg-type]
+            backend=backend,
+            scheme=scheme,
         )
     sup_msg = str(sup_exc.value)
     assert "CPU solver found an unsupported or nonfinite boundary or junction flux" in sup_msg

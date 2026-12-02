@@ -294,9 +294,12 @@ def _as_optional_bool_list(arr: np.ndarray, col: str, label: str, *, default: bo
 def _as_reach_end_list(arr: np.ndarray, col: str, label: str) -> list[ReachEnd]:
     out: list[ReachEnd] = []
     for i, val in enumerate(_as_str_list(arr, col, label)):
-        if val not in ("left", "right"):
+        if val == "left":
+            out.append("left")
+        elif val == "right":
+            out.append("right")
+        else:
             raise ValueError(f"{label} column {col!r} row {i} must be 'left' or 'right', got {val!r}")
-        out.append(cast("ReachEnd", val))
     return out
 
 
