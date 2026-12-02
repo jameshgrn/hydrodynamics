@@ -61,9 +61,9 @@ ds = res.to_xarray()  # or res.to_dataframe(), res.to_polars(), res.to_arrow()
 
 Pass dicts, Pandas/Polars/GeoPandas DataFrames, PyArrow tables, or DuckDB relations:
 - `cells` (required): `reach`, `dx`, `bed`, `width`, `initial_stage` (or `initial_area`), optional `cell_index`, `side_slope`, `manning`, `initial_discharge`.
-- Topology (pass **one**):
-  - `reaches`: `reach`, `from_node`, `to_node` (degree-3 shared nodes auto-wire 3-way junctions; degree-1 nodes are external ports).
-  - `junctions`: `reach_1`, `end_1`, `reach_2`, `end_2`, `reach_3`, `end_3`.
+- Topology (pass `reaches` **or** explicit `junctions`/`links`):
+  - `reaches`: `reach` plus either (`from_node`, `to_node`) or directed `to_reach` (scalar, list, or multi-row edge list; degree-1 external ports, degree-2 cell-to-cell serial links, degree-3 junctions, degree-4+ auto-split into 3-way junctions).
+  - `junctions` / `links`: explicit 3-way `junctions` (`reach_1..3`, `end_1..3`) and/or serial `links` (`upstream_reach`, `downstream_reach`, matching `net.add_link(up, dn)`).
 - `boundaries`: `reach`, `end` (`"left"|"right"`), `kind` (`"wall"|"stage"|"discharge"`), optional `base`, `amplitude`, `start`, `duration`.
 - `boundary_series`: `reach`, `end`, `time_s`, `value`, optional `kind`.
 - `sources` (optional): `reach`, `base`, optional `name`, `distance_m` (point) or `start_m`/`end_m` (interval), `per_meter`, `amplitude`, `start`, `duration`.

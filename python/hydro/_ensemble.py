@@ -517,6 +517,7 @@ def _clone_network(base: Network) -> Network:
     net._initial = [arr.copy() for arr in base._initial]
     net._links = [arr.copy() for arr in base._links]
     net._ports = list(base._ports)
+    net._serial_links = list(getattr(base, "_serial_links", ()))
     net._junctions = list(base._junctions)
     net._boundaries = list(base._boundaries)
     net._boundary_samples = [arr.copy() for arr in base._boundary_samples]

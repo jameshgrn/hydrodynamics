@@ -384,6 +384,33 @@ def inspect_network(network: Network, *, duration: float | None = None) -> tuple
                 )
             )
 
+    for up_name, dn_name in getattr(network, "_serial_links", ()):
+        up_info = network._reaches[up_name]
+        dn_info = network._reaches[dn_name]
+        up_last = up_info.first + up_info.count - 1
+        dn_first = dn_info.first
+        step = abs(float(bed[dn_first]) - float(bed[up_last]))
+        limit = max(1.0, 0.5 * max(float(depth[up_last]), float(depth[dn_first])))
+        if step > limit:
+            diagnostics.append(
+                Diagnostic(
+                    severity="warning",
+                    code="steep_bed_step",
+                    reach=up_name,
+                    cell_index=up_last,
+                    distance_m=float(up_info.length),
+                    message=(
+                        f"Steep bed step of {step:.3f} m across serial link from reach "
+                        f"{up_name!r} (cell {up_last}) to {dn_name!r} (cell {dn_first}) "
+                        f"(threshold {limit:.3f} m)"
+                    ),
+                    hint=(
+                        "Smooth abrupt bed discontinuities across serial reach seams "
+                        "to avoid spurious wave reflections or drying."
+                    ),
+                )
+            )
+
     for j_idx, ports in enumerate(network._junctions):
         j_cells: list[int] = []
         j_ends: list[int] = []

@@ -153,6 +153,7 @@ class Network:
         self._initial: list[np.ndarray] = []
         self._links: list[np.ndarray] = []
         self._ports: list[tuple[int, int]] = []
+        self._serial_links: list[tuple[str, str]] = []
         self._junctions: list[tuple[int, int, int]] = []
         self._boundaries: list[tuple[int, int, float, float, float, float, int, int]] = []
         self._boundary_samples: list[np.ndarray] = []
@@ -312,6 +313,24 @@ class Network:
             raise ValueError(f"endpoint ({reach!r}, {end!r}) is already assigned")
         self._assigned_ports.add(port)
         return port
+
+    def add_link(self, upstream: str, downstream: str) -> None:
+        """Connect `(upstream, 'right')` directly to `(downstream, 'left')` as a serial reach link."""
+        if upstream not in self._reaches:
+            raise ValueError(f"unknown reach {upstream!r}")
+        if downstream not in self._reaches:
+            raise ValueError(f"unknown reach {downstream!r}")
+        if upstream == downstream:
+            raise ValueError(f"reach {upstream!r} cannot be serially linked to itself")
+        up_port = self._reaches[upstream].right_port
+        dn_port = self._reaches[downstream].left_port
+        if up_port in self._assigned_ports:
+            raise ValueError(f"endpoint ({upstream!r}, 'right') is already assigned")
+        if dn_port in self._assigned_ports:
+            raise ValueError(f"endpoint ({downstream!r}, 'left') is already assigned")
+        self._assigned_ports.add(up_port)
+        self._assigned_ports.add(dn_port)
+        self._serial_links.append((upstream, downstream))
 
     def add_junction(
         self,
@@ -676,6 +695,7 @@ class Network:
         *,
         reaches: Any = None,
         junctions: Any = None,
+        links: Any = None,
         boundaries: Any = None,
         boundary_series: Any = None,
         gauges: Any = None,
@@ -690,6 +710,7 @@ class Network:
             cells,
             reaches=reaches,
             junctions=junctions,
+            links=links,
             boundaries=boundaries,
             boundary_series=boundary_series,
             gauges=gauges,
@@ -726,14 +747,49 @@ class Network:
 
         cells = np.concatenate(self._cells)
         initial = np.concatenate(self._initial)
-        links = np.concatenate(self._links)
-        ports = np.array(self._ports, dtype=PORT_DTYPE)
+        links = np.concatenate([arr.copy() for arr in self._links])
+
+        linked_ports: set[int] = set()
+        for up_name, dn_name in self._serial_links:
+            up_info = self._reaches[up_name]
+            dn_info = self._reaches[dn_name]
+            linked_ports.add(up_info.right_port)
+            linked_ports.add(dn_info.left_port)
+            up_last = up_info.first + up_info.count - 1
+            dn_first = dn_info.first
+            links[up_last]["right"] = np.uint32(dn_first)
+            links[dn_first]["left"] = np.uint32(up_last)
+
+        port_map: dict[int, int] = {}
+        active_ports: list[tuple[int, int]] = []
+        for old_port, port_entry in enumerate(self._ports):
+            if old_port in linked_ports:
+                continue
+            new_port = len(active_ports)
+            port_map[old_port] = new_port
+            active_ports.append(port_entry)
+            cell_idx, end_id = port_entry
+            end_col = "left" if end_id == LEFT_END else "right"
+            links[cell_idx][end_col] = np.uint32(PORT_BIT | new_port)
+
+        ports = np.array(active_ports, dtype=PORT_DTYPE) if active_ports else np.empty(0, dtype=PORT_DTYPE)
         if self._junctions:
             junctions = np.empty(len(self._junctions), dtype=JUNCTION_DTYPE)
-            junctions["ports"] = np.asarray(self._junctions, dtype=np.uint32)
+            junctions["ports"] = np.asarray(
+                [(port_map[p1], port_map[p2], port_map[p3]) for p1, p2, p3 in self._junctions],
+                dtype=np.uint32,
+            )
         else:
             junctions = np.empty(0, dtype=JUNCTION_DTYPE)
-        boundaries = np.array(self._boundaries, dtype=BOUNDARY_DTYPE)
+        remapped_boundaries = [
+            (port_map[p], kind_id, base, amp, start, dur, first_s, s_cnt)
+            for p, kind_id, base, amp, start, dur, first_s, s_cnt in self._boundaries
+        ]
+        boundaries = (
+            np.array(remapped_boundaries, dtype=BOUNDARY_DTYPE)
+            if remapped_boundaries
+            else np.empty(0, dtype=BOUNDARY_DTYPE)
+        )
         boundary_samples = (
             np.concatenate(self._boundary_samples)
             if self._boundary_samples

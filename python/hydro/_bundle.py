@@ -37,7 +37,7 @@ def save_network(network: Network, directory: str | Path) -> Path:
         pq.write_table(tbl, bundle_dir / f"{name}.parquet")
         row_counts[name] = int(tbl.num_rows)
 
-    for name in ("sources", "source_series"):
+    for name in ("links", "sources", "source_series"):
         parquet_path = bundle_dir / f"{name}.parquet"
         if name in tables:
             tbl = tables[name]
@@ -93,11 +93,13 @@ def load_network(directory: str | Path) -> Network:
             raise FileNotFoundError(f"missing bundle table {parquet_path}")
         tables[name] = pq.read_table(parquet_path)
 
+    links_path = bundle_dir / "links.parquet"
     sources_path = bundle_dir / "sources.parquet"
     source_series_path = bundle_dir / "source_series.parquet"
     return Network.from_tables(
         tables["cells"],
         junctions=tables["junctions"],
+        links=pq.read_table(links_path) if links_path.is_file() else None,
         boundaries=tables["boundaries"],
         boundary_series=tables["boundary_series"],
         gauges=tables["gauges"],
@@ -134,7 +136,10 @@ def schema_spec() -> dict[str, Any]:
                 "froude_limit": 1.0,
                 "rule": f"Open stage/discharge ports must stay wet (depth > {DRY_DEPTH} m) and subcritical (Fr < 1).",
             },
-            "topology": "Every reach 'left' and 'right' endpoint must be assigned to exactly one boundary or three-way junction.",
+            "topology": (
+                "Every reach 'left' and 'right' endpoint must be assigned to a boundary, "
+                "a serial reach link, or a three-way junction."
+            ),
         },
         "input_tables": {
             "cells": {
@@ -179,13 +184,40 @@ def schema_spec() -> dict[str, Any]:
                 },
             },
             "reaches": {
-                "description": "Optional node-topology table (alternative to junctions; do not pass both).",
+                "description": (
+                    "Optional graph-topology table via shared nodes ('from_node', 'to_node') or "
+                    "directed downstream pointers ('to_reach'); mutually exclusive with junctions/links."
+                ),
                 "columns": {
                     "reach": {"type": "string", "required": True},
-                    "from_node": {"type": "string|int64", "required": True, "constraints": "assigned to reach 'left'"},
-                    "to_node": {"type": "string|int64", "required": True, "constraints": "assigned to reach 'right'"},
+                    "from_node": {
+                        "type": "string|int64",
+                        "required": "required in node mode",
+                        "constraints": "assigned to reach 'left'",
+                    },
+                    "to_node": {
+                        "type": "string|int64",
+                        "required": "required in node mode",
+                        "constraints": "assigned to reach 'right'",
+                    },
+                    "to_reach": {
+                        "type": "string|list<string>|null",
+                        "required": "required in pointer mode",
+                        "constraints": "downstream reach(es) connected to reach 'right'; null/empty for outlets",
+                    },
                 },
-                "constraints": "Nodes must have degree 1 (boundary) or degree 3 (3-way junction); degree 2 or 4+ is invalid.",
+                "constraints": (
+                    "Degree-1 nodes remain open for boundaries; consistent degree-2 nodes wire cell-to-cell "
+                    "serial links; degree-3 nodes wire 3-way junctions; degree-4+ nodes split automatically "
+                    "into cascaded 3-way junctions."
+                ),
+            },
+            "links": {
+                "description": "Optional explicit serial reach links connecting upstream 'right' to downstream 'left'.",
+                "columns": {
+                    "upstream_reach": {"type": "string", "required": True},
+                    "downstream_reach": {"type": "string", "required": True},
+                },
             },
             "junctions": {
                 "description": "Explicit three-way junctions connecting three distinct reach endpoints.",
