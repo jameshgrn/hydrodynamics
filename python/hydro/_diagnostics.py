@@ -17,6 +17,7 @@ from ._core import (
     WALL_BOUNDARY,
 )
 from ._hydraulics import _evaluate_forcing_at
+from ._time import coerce_duration_seconds
 
 if TYPE_CHECKING:
     from . import Network
@@ -134,11 +135,11 @@ def _inspect_open_port(
         )
 
 
-def inspect_network(network: Network, *, duration: float | None = None) -> tuple[Diagnostic, ...]:
+def inspect_network(network: Network, *, duration: Any = None) -> tuple[Diagnostic, ...]:
     """Run physics and configuration pre-flight checks on an assembled `Network`."""
     duration_f: float | None = None
     if duration is not None:
-        duration_f = float(duration)
+        duration_f = coerce_duration_seconds(duration, name="duration")
         if not np.isfinite(duration_f) or duration_f <= 0.0:
             raise ValueError(f"duration must be finite and positive, got {duration!r}")
 

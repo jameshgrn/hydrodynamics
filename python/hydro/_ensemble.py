@@ -30,6 +30,7 @@ from ._core import (
     solve,
 )
 from ._tabular import _as_float64_array, _as_str_list, _extract_columns, _row_count
+from ._time import coerce_duration_seconds, format_epoch_iso
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -91,6 +92,18 @@ class EnsembleResult:
         return np.ascontiguousarray(stacked, dtype=np.float64)
 
     @property
+    def epoch(self) -> np.datetime64 | None:
+        return self.results[0].epoch if self.results else None
+
+    @property
+    def timestamps(self) -> np.ndarray | None:
+        ep = self.epoch
+        if ep is None:
+            return None
+        offsets_ns = np.rint(self.times * 1e9).astype(np.int64).astype("timedelta64[ns]")
+        return ep.astype("datetime64[ns]") + offsets_ns
+
+    @property
     def times(self) -> np.ndarray:
         if not self.results:
             raise ValueError("ensemble has no results")
@@ -125,9 +138,12 @@ class EnsembleResult:
 
         from ._tabular import result_to_arrow
 
-        schema = pa.schema(
+        ep = self.epoch
+        fields = [pa.field("run_id", pa.string(), nullable=False)]
+        if ep is not None:
+            fields.append(pa.field("timestamp", pa.timestamp("ns", tz="UTC"), nullable=False))
+        fields.extend(
             [
-                pa.field("run_id", pa.string(), nullable=False),
                 pa.field("time_s", pa.float64(), nullable=False),
                 pa.field("gauge", pa.string(), nullable=False),
                 pa.field("reach", pa.string(), nullable=True),
@@ -138,14 +154,17 @@ class EnsembleResult:
                 pa.field("discharge_m3_s", pa.float64(), nullable=False),
                 pa.field("velocity_m_s", pa.float64(), nullable=False),
                 pa.field("froude", pa.float64(), nullable=False),
-            ],
-            metadata={
-                "device": self.device,
-                "steps": str(self.steps),
-                "gpu_seconds": repr(self.gpu_seconds),
-                "total_volume_residual": repr(self.total_volume_residual),
-            },
+            ]
         )
+        metadata = {
+            "device": self.device,
+            "steps": str(self.steps),
+            "gpu_seconds": repr(self.gpu_seconds),
+            "total_volume_residual": repr(self.total_volume_residual),
+        }
+        if ep is not None:
+            metadata["epoch"] = format_epoch_iso(ep)
+        schema = pa.schema(fields, metadata=metadata)
         if not self.results:
             return schema.empty_table()
 
@@ -220,6 +239,9 @@ class EnsembleResult:
             "time": ("time", self.times, {"units": "s"}),
             "gauge": ("gauge", list(ref_names)),
         }
+        ts = self.timestamps
+        if ts is not None:
+            coords["timestamp"] = ("time", ts)
         beds = np.array([[s.bed_m for s in res.stations] for res in self.results], dtype=np.float64)
         widths = np.array([[s.width_m for s in res.stations] for res in self.results], dtype=np.float64)
         slopes = np.array([[s.side_slope for s in res.stations] for res in self.results], dtype=np.float64)
@@ -252,6 +274,14 @@ class EnsembleResult:
                     {"units": "m"},
                 )
 
+        attrs: dict[str, Any] = {
+            "device": self.device,
+            "steps": self.steps,
+            "gpu_seconds": self.gpu_seconds,
+            "total_volume_residual": self.total_volume_residual,
+        }
+        if self.epoch is not None:
+            attrs["epoch"] = format_epoch_iso(self.epoch)
         return xr.Dataset(
             data_vars={
                 "stage": (("run", "time", "gauge"), stage, {"units": "m"}),
@@ -261,12 +291,7 @@ class EnsembleResult:
                 "froude": (("run", "time", "gauge"), self.froude, {"units": "1"}),
             },
             coords=coords,
-            attrs={
-                "device": self.device,
-                "steps": self.steps,
-                "gpu_seconds": self.gpu_seconds,
-                "total_volume_residual": self.total_volume_residual,
-            },
+            attrs=attrs,
         )
 
 
@@ -435,6 +460,7 @@ def _unpack_member_result(
         final_area=np.ascontiguousarray(final_area, dtype=np.float64),
         final_discharge=np.ascontiguousarray(final_discharge, dtype=np.float64),
         stations=stations,
+        epoch=net.epoch,
     )
 
 
@@ -442,8 +468,8 @@ def solve_ensemble(
     networks: Sequence[Network],
     *,
     run_ids: Sequence[str] | None = None,
-    duration: float,
-    sample_interval: float,
+    duration: Any,
+    sample_interval: Any,
     max_step: float = 180.0,
     cfl: float = 0.45,
     backend: Backend = "auto",
@@ -457,14 +483,24 @@ def solve_ensemble(
     if not networks_list:
         raise ValueError("networks must not be empty")
 
+    first_epoch = networks_list[0].epoch
+    for idx, net_item in enumerate(networks_list[1:], start=1):
+        if net_item.epoch != first_epoch:
+            raise ValueError(
+                f"all networks in solve_ensemble must share the same epoch; "
+                f"networks[0].epoch={first_epoch!r} != networks[{idx}].epoch={net_item.epoch!r}"
+            )
+
+    dur_s = coerce_duration_seconds(duration, name="duration")
+    interval_s = coerce_duration_seconds(sample_interval, name="sample_interval")
     resolved_run_ids = _validate_run_ids(run_ids, len(networks_list))
     cases = [net.to_case() for net in networks_list]
     packed_case, c_off, g_off = _pack_cases(cases)
 
     raw = solve(
         packed_case,
-        duration=duration,
-        sample_interval=sample_interval,
+        duration=dur_s,
+        sample_interval=interval_s,
         max_step=max_step,
         cfl=cfl,
         backend=backend,
@@ -511,7 +547,7 @@ def _validated_param_array(arr: np.ndarray, col: str, kind: str) -> np.ndarray:
 def _clone_network(base: Network) -> Network:
     from . import Network
 
-    net = Network()
+    net = Network(epoch=base.epoch)
     net._reaches = dict(base._reaches)
     net._cells = [arr.copy() for arr in base._cells]
     net._initial = [arr.copy() for arr in base._initial]
@@ -535,8 +571,8 @@ def sweep_ensemble(
     base_network: Network,
     parameters: Any,
     *,
-    duration: float,
-    sample_interval: float,
+    duration: Any,
+    sample_interval: Any,
     max_step: float = 180.0,
     cfl: float = 0.45,
     backend: Backend = "auto",

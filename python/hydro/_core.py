@@ -423,6 +423,14 @@ class Result:
     final_area: np.ndarray
     final_discharge: np.ndarray
     stations: tuple[GaugeStation, ...]
+    epoch: np.datetime64 | None = None
+
+    @property
+    def timestamps(self) -> np.ndarray | None:
+        if self.epoch is None:
+            return None
+        offsets_ns = np.rint(self.times * 1e9).astype(np.int64).astype("timedelta64[ns]")
+        return self.epoch.astype("datetime64[ns]") + offsets_ns
 
     @property
     def gauge_names(self) -> tuple[str, ...]:

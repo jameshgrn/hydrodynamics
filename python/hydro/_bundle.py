@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ._core import DRY_DEPTH, GRAVITY
+from ._time import format_epoch_iso
 
 if TYPE_CHECKING:
     from . import Network
@@ -46,12 +47,14 @@ def save_network(network: Network, directory: str | Path) -> Path:
         elif parquet_path.exists():
             parquet_path.unlink()
 
-    manifest = {
+    manifest: dict[str, Any] = {
         "format": BUNDLE_FORMAT,
         "version": BUNDLE_VERSION,
         "reaches": list(network._reaches.keys()),
         "row_counts": row_counts,
     }
+    if network.epoch is not None:
+        manifest["epoch"] = format_epoch_iso(network.epoch)
     (bundle_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return bundle_dir.resolve()
 
@@ -105,6 +108,7 @@ def load_network(directory: str | Path) -> Network:
         gauges=tables["gauges"],
         sources=pq.read_table(sources_path) if sources_path.is_file() else None,
         source_series=pq.read_table(source_series_path) if source_series_path.is_file() else None,
+        epoch=manifest.get("epoch"),
     )
 
 
@@ -254,10 +258,15 @@ def schema_spec() -> dict[str, Any]:
                         "enum": ["stage", "discharge"],
                     },
                     "time_s": {
-                        "type": "float64",
-                        "required": True,
+                        "type": "float64|timestamp",
+                        "required": "exactly one of time_s or timestamp",
                         "unit": "s",
                         "constraints": "strictly increasing, >= 2 rows per endpoint",
+                    },
+                    "timestamp": {
+                        "type": "timestamp[ns, tz=UTC]|string",
+                        "required": "exactly one of time_s or timestamp",
+                        "constraints": "strictly increasing UTC/ISO-8601 timestamps",
                     },
                     "value": {"type": "float64", "required": True, "unit": "m or m3/s"},
                 },
@@ -345,10 +354,15 @@ def schema_spec() -> dict[str, Any]:
                         "constraints": "false for total m3/s, true for m2/s per meter along interval",
                     },
                     "time_s": {
-                        "type": "float64",
-                        "required": True,
+                        "type": "float64|timestamp",
+                        "required": "exactly one of time_s or timestamp",
                         "unit": "s",
                         "constraints": "strictly increasing, >= 2 rows per source",
+                    },
+                    "timestamp": {
+                        "type": "timestamp[ns, tz=UTC]|string",
+                        "required": "exactly one of time_s or timestamp",
+                        "constraints": "strictly increasing UTC/ISO-8601 timestamps",
                     },
                     "value": {"type": "float64", "required": True, "unit": "m3/s or m2/s"},
                 },
@@ -357,6 +371,11 @@ def schema_spec() -> dict[str, Any]:
         "output_hydrograph": {
             "description": "Long-format Arrow/Parquet/DuckDB table returned by `Result.to_arrow()`.",
             "columns": {
+                "timestamp": {
+                    "type": "timestamp[ns, tz=UTC]",
+                    "nullable": False,
+                    "present": "included when Network/Result has a non-null epoch",
+                },
                 "time_s": {"type": "float64", "nullable": False, "unit": "s"},
                 "gauge": {"type": "string", "nullable": False},
                 "reach": {"type": "string", "nullable": True},
