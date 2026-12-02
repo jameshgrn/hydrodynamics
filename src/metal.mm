@@ -18,6 +18,7 @@ enum BufferSlot : Index {
     partial_slot, interval_slot, volume_slot, gauge_slot, sample_slot, error_slot,
     rk_base_slot, rk_stage_slot, boundary_sample_slot,
     area_err_in_slot, area_err_out_slot, rk_delta_area_slot,
+    source_bits_slot, source_span_slot, source_slot,
     buffer_count, rk_phase_slot = buffer_count
 };
 
@@ -30,6 +31,7 @@ struct DeviceOptions {
     Index gauges;
     Index intervals;
     Index partials;
+    Index sources;
 };
 
 struct Clock {
@@ -62,8 +64,9 @@ static_assert(sizeof(Index) == 4 && sizeof(float) == 4);
 static_assert(sizeof(Cell<float>) == 24 && sizeof(State<float>) == 8);
 static_assert(sizeof(Links) == 8 && sizeof(Port) == 8 && sizeof(Junction) == 12);
 static_assert(sizeof(Boundary<float>) == 32 && sizeof(BoundarySample<float>) == 8);
+static_assert(sizeof(LateralSource<float>) == 36 && sizeof(SourceSpan) == 12);
 static_assert(sizeof(PortFlux<float>) == 8);
-static_assert(sizeof(DeviceOptions) == 32 && sizeof(Clock) == 24);
+static_assert(sizeof(DeviceOptions) == 36 && sizeof(Clock) == 24);
 static_assert(sizeof(Interval) == 8 && sizeof(Volume) == 16 && sizeof(DeviceSample) == 8);
 
 std::string error_text(NSError* error) {
@@ -235,6 +238,27 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         }
         const auto sample_count = times.size() * input.gauges.size();
         const auto interval_count = as_index(times.size() - 1);
+
+        std::vector<Index> source_bits((input.cells.size() + 31) / 32, 0);
+        std::vector<SourceSpan> source_spans(input.sources.empty() ? 1 : input.cells.size(), {0, 0, 0});
+        std::vector<LateralSource<float>> sorted_sources(input.sources.size());
+        Index active_source_cells = 0;
+        if (!input.sources.empty()) {
+            for (const auto& src : input.sources) {
+                source_spans[src.cell].count += 1;
+                source_bits[src.cell >> 5] |= (1u << (src.cell & 31u));
+            }
+            Index offset = 0;
+            for (std::size_t c = 0; c < input.cells.size(); ++c) {
+                if (source_spans[c].count != 0) {
+                    source_spans[c].first = offset;
+                    source_spans[c].volume_slot = active_source_cells++;
+                    offset += source_spans[c].count;
+                    source_spans[c].count = 0;
+                }
+            }
+        }
+
         id<MTLBuffer> buffers[buffer_count]{};
         buffers[cell_slot] = buffer<Cell<float>>(device, input.cells.size(), @"Cell geometry");
         buffers[link_slot] = upload(device, input.links, @"Cell connectivity");
@@ -250,12 +274,14 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         buffers[clock_slot] = buffer<Clock>(device, 1, @"Clock");
         buffers[partial_slot] = buffer<float>(device, update_groups, @"CFL partial maxima");
         buffers[interval_slot] = buffer<Interval>(device, interval_count, @"Output intervals");
-        buffers[volume_slot] = buffer<Volume>(device, input.boundaries.size(), @"Boundary volumes");
+        const std::size_t volume_count = input.boundaries.size() + active_source_cells;
+        buffers[volume_slot] = buffer<Volume>(device, volume_count, @"Boundary volumes");
         buffers[gauge_slot] = upload(device, input.gauges, @"Gauge locations");
         buffers[sample_slot] = buffer<DeviceSample>(device, sample_count, @"Hydrograph samples");
         buffers[error_slot] = buffer<Index>(device, 1, @"Solver errors");
         buffers[area_err_in_slot] = buffer<float>(device, input.cells.size(), @"Area error A");
         buffers[area_err_out_slot] = buffer<float>(device, input.cells.size(), @"Area error B");
+        buffers[source_bits_slot] = upload(device, source_bits, @"Lateral source bitset");
         if (second_order) {
             buffers[rk_base_slot] = buffer<State<float>>(device, input.cells.size(), @"RK drag half step");
             buffers[rk_stage_slot] = buffer<State<float>>(device, input.cells.size(), @"RK predictor");
@@ -283,6 +309,9 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
             boundary_samples[i] = {as_float(sample.time), as_float(sample.value)};
         }
         auto* volumes = contents<Volume>(buffers[volume_slot]);
+        for (std::size_t i = 0; i < volume_count; ++i) {
+            volumes[i] = {};
+        }
         for (std::size_t i = 0; i < input.boundaries.size(); ++i) {
             const auto boundary = input.boundaries[i];
             boundaries[i] = {boundary.port, boundary.kind, as_float(boundary.base), as_float(boundary.amplitude),
@@ -294,8 +323,24 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
                     throw std::invalid_argument("boundary series times are indistinguishable in Metal FP32");
                 }
             }
-            volumes[i] = {};
         }
+        for (const auto& src : input.sources) {
+            auto& span = source_spans[src.cell];
+            sorted_sources[span.first + span.count] = {
+                src.cell, src.reserved, as_float(src.base), as_float(src.amplitude),
+                as_float(src.start), as_float(src.duration), as_float(src.scale),
+                src.first_sample, src.sample_count
+            };
+            span.count += 1;
+            for (Index j = 1; j < src.sample_count; ++j) {
+                const Index index = src.first_sample + j;
+                if (!(boundary_samples[index].time > boundary_samples[index - 1].time)) {
+                    throw std::invalid_argument("lateral source series times are indistinguishable in Metal FP32");
+                }
+            }
+        }
+        buffers[source_span_slot] = upload(device, source_spans, @"Lateral source spans");
+        buffers[source_slot] = upload(device, sorted_sources, @"Lateral sources");
         auto* intervals = contents<Interval>(buffers[interval_slot]);
         for (Index i = 0; i < interval_count; ++i) {
             intervals[i] = {as_float(times[i]), positive_float(times[i + 1] - times[i])};
@@ -304,7 +349,7 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
         *contents<DeviceOptions>(buffers[options_slot]) = {
             second_order ? std::min(cfl, 0.40f) : cfl, positive_float(options.max_step), as_index(input.cells.size()),
             as_index(input.boundaries.size()), as_index(input.junctions.size()), as_index(input.gauges.size()),
-            interval_count, as_index(update_groups)
+            interval_count, as_index(update_groups), as_index(input.sources.size())
         };
         auto* clock = contents<Clock>(buffers[clock_slot]);
         auto* errors = contents<Index>(buffers[error_slot]);
@@ -416,7 +461,7 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
             }
         }
         result.steps = clock->steps;
-        for (std::size_t i = 0; i < input.boundaries.size(); ++i) {
+        for (std::size_t i = 0; i < volume_count; ++i) {
             const auto volume = volumes[i];
             if (!std::isfinite(volume.net) || !std::isfinite(volume.gross)) {
                 throw std::runtime_error("Metal boundary volume exceeds FP32 range");

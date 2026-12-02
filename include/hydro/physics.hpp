@@ -133,14 +133,16 @@ template<class T> inline PortFlux<T> open_port(Cell<T> cell, Water<T> w, T h, T 
                                            pressure(cell.width, cell.side_slope, w.h)};
 }
 
-template<class T> inline T forcing(Boundary<T> boundary, T time,
+template<class T>
+inline T eval_hydrograph(T base, T amplitude, T start, T duration,
+                         Index first_sample, Index sample_count, T time,
 #ifdef __METAL_VERSION__
-                                   device
+                         device
 #endif
-                                   const BoundarySample<T>* samples) {
-    if (boundary.sample_count != 0) {
-        Index lo = boundary.first_sample;
-        Index hi = lo + boundary.sample_count - 1;
+                         const BoundarySample<T>* samples) {
+    if (sample_count != 0) {
+        Index lo = first_sample;
+        Index hi = lo + sample_count - 1;
         if (time <= samples[lo].time) return samples[lo].value;
         if (time >= samples[hi].time) return samples[hi].value;
         while (hi - lo > 1) {
@@ -153,15 +155,62 @@ template<class T> inline T forcing(Boundary<T> boundary, T time,
         const T fraction = (time - left.time) / (right.time - left.time);
         return left.value + fraction * (right.value - left.value);
     }
-    if (boundary.amplitude == T(0) || time <= boundary.start || boundary.duration <= T(0)) {
-        return boundary.base;
+    if (amplitude == T(0) || time <= start || duration <= T(0)) {
+        return base;
     }
-    const T x = (time - boundary.start) / boundary.duration;
+    const T x = (time - start) / duration;
     if (x >= T(1)) {
-        return boundary.base;
+        return base;
     }
     const T shape = T(4) * x * (T(1) - x);
-    return boundary.base + boundary.amplitude * shape * shape;
+    return base + amplitude * shape * shape;
+}
+
+template<class T> inline T forcing(Boundary<T> boundary, T time,
+#ifdef __METAL_VERSION__
+                                   device
+#endif
+                                   const BoundarySample<T>* samples) {
+    return eval_hydrograph(boundary.base, boundary.amplitude, boundary.start, boundary.duration,
+                           boundary.first_sample, boundary.sample_count, time, samples);
+}
+
+template<class T> inline T lateral_discharge(LateralSource<T> source, T time,
+#ifdef __METAL_VERSION__
+                                             device
+#endif
+                                             const BoundarySample<T>* samples) {
+    return source.scale * eval_hydrograph(source.base, source.amplitude, source.start,
+                                          source.duration, source.first_sample,
+                                          source.sample_count, time, samples);
+}
+
+template<class T>
+struct LateralIncrement {
+    T delta_area;      // Realized lateral area change (m^2)
+    T delta_discharge; // Realized lateral momentum/discharge change (m^3/s)
+    T volume;          // Realized lateral volume entering domain (m^3)
+    bool clamped_to_dry;
+};
+
+template<class T>
+inline LateralIncrement<T> resolve_lateral(Cell<T> cell, T u_streamwise,
+                                           T a_available, T q_lat, T dt) {
+    if (q_lat == T(0)) {
+        return {T(0), T(0), T(0), false};
+    }
+    const T raw_da = (dt / cell.dx) * q_lat;
+    if (raw_da >= T(0)) {
+        // Lateral inflow enters normal to bank with zero streamwise momentum.
+        return {raw_da, T(0), dt * q_lat, false};
+    }
+    if (-raw_da < a_available) {
+        // Lateral outflow leaves carrying the cell's streamwise velocity u.
+        return {raw_da, u_streamwise * raw_da, dt * q_lat, false};
+    }
+    // Sink exceeds remaining water in cell: clamp area to 0 and record exact realized volume.
+    const T da = -a_available;
+    return {da, u_streamwise * da, -a_available * cell.dx, true};
 }
 
 } // namespace detail

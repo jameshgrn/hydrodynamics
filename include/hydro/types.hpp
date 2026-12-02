@@ -71,6 +71,25 @@ struct BoundarySample {
 };
 
 template<class T>
+struct LateralSource {
+    Index cell;
+    Index reserved = 0;
+    T base = T(0);
+    T amplitude = T(0);
+    T start = T(0);
+    T duration = T(0);
+    T scale = T(1);
+    Index first_sample = 0;
+    Index sample_count = 0;
+};
+
+struct SourceSpan {
+    Index first;
+    Index count;
+    Index volume_slot;
+};
+
+template<class T>
 struct PortFlux {
     T mass;     // Along the reach, even at a left endpoint.
     T momentum; // Momentum flux less the adjacent cell's hydrostatic pressure.

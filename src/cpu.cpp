@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
@@ -38,10 +39,29 @@ void sample(const Case& input, const std::vector<Cell<T>>& cells,
 }
 
 template<class T>
+std::pair<State<T>, T> advance_inviscid_lateral(const Cell<T>& cell, State<T> state,
+                                                PortFlux<T> left, PortFlux<T> right,
+                                                T q_lat, T dt) {
+    const T ratio = dt / cell.dx;
+    const T delta_a_face = ratio * (left.mass - right.mass);
+    const T delta_q_face = ratio * (left.momentum - right.momentum);
+    const T u = detail::water(cell, state).u;
+    const T a_avail = std::max(T(0), state.area + delta_a_face);
+    const auto lat = detail::resolve_lateral(cell, u, a_avail, q_lat, dt);
+    const T a = lat.clamped_to_dry ? T(0) : (state.area + delta_a_face + lat.delta_area);
+    T q = state.discharge + delta_q_face + lat.delta_discharge;
+    if (a >= T(0) && a <= area(cell, detail::dry_depth<T>())) {
+        q = T(0);
+    }
+    return {{a, q}, lat.volume};
+}
+
+template<class T>
 Result solve(const Case& input, const Options& options, Scheme scheme,
              const std::vector<Cell<T>>& cells, std::vector<State<T>> current,
              const std::vector<Boundary<T>>& boundaries,
-             const std::vector<BoundarySample<T>>& boundary_samples) {
+             const std::vector<BoundarySample<T>>& boundary_samples,
+             const std::vector<LateralSource<T>>& sources) {
     const auto times = sample_times(options);
     const auto count = cells.size();
     const bool second_order = scheme == Scheme::second_order;
@@ -62,6 +82,35 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
         stage.resize(count);
         reconstructions.resize(count);
     }
+    std::vector<std::uint32_t> source_bits;
+    std::vector<SourceSpan> source_spans;
+    std::vector<LateralSource<T>> sorted_sources;
+    if (!sources.empty()) {
+        source_bits.assign((count + 31) / 32, 0);
+        source_spans.assign(count, {0, 0, 0});
+        for (const auto& src : sources) {
+            source_spans[src.cell].count += 1;
+            source_bits[src.cell >> 5] |= (1u << (src.cell & 31u));
+        }
+        Index offset = 0;
+        Index active_source_cells = 0;
+        for (std::size_t c = 0; c < count; ++c) {
+            if (source_spans[c].count != 0) {
+                source_spans[c].first = offset;
+                source_spans[c].volume_slot = active_source_cells++;
+                offset += source_spans[c].count;
+                source_spans[c].count = 0;
+            }
+        }
+        sorted_sources.resize(sources.size());
+        for (const auto& src : sources) {
+            auto& span = source_spans[src.cell];
+            sorted_sources[span.first + span.count] = src;
+            span.count += 1;
+        }
+    }
+    std::vector<double> tile_lat_net(tiles, 0.0);
+    std::vector<double> tile_lat_gross(tiles, 0.0);
     std::vector<T> max_rates(tiles);
     std::vector<std::size_t> invalid_cells(tiles, count);
     std::vector<unsigned char> invalid_ports(tiles, 0);
@@ -106,6 +155,24 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
         const auto right = is_port(links.right) ? ports[links.right & ~port_bit] :
             PortFlux<T>{faces[i].mass, faces[i].left_momentum};
         return {left, right};
+    };
+
+    const auto has_source = [&](std::size_t cell_idx) -> bool {
+        return !sorted_sources.empty() &&
+               (source_bits[cell_idx >> 5] & (1u << (cell_idx & 31u))) != 0u;
+    };
+
+    const auto cell_lateral_q = [&](std::size_t cell_idx, T forcing_time) -> T {
+        if (!has_source(cell_idx)) {
+            return T(0);
+        }
+        const auto span = source_spans[cell_idx];
+        T q_lat = T(0);
+        for (Index k = 0; k < span.count; ++k) {
+            q_lat += detail::lateral_discharge(sorted_sources[span.first + k], forcing_time,
+                                               boundary_samples.data());
+        }
+        return q_lat;
     };
 
     const auto accumulate_volumes = [&](double weight) {
@@ -250,17 +317,31 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                 run_tiles(tiles, [&](std::size_t tile) {
                     const auto begin = tile * count / tiles;
                     const auto end = (tile + 1) * count / tiles;
+                    double lat_net = 0.0;
+                    double lat_gross = 0.0;
                     for (auto i = begin; i < end; ++i) {
                         const auto [left, right] = cell_fluxes(i);
-                        Cell<T> inviscid = cells[i];
-                        inviscid.manning = T(0);
-                        const auto updated = advance(inviscid, base[i], left, right, state_dt);
+                        State<T> updated;
+                        if (has_source(i)) {
+                            const T q_lat = cell_lateral_q(i, static_cast<T>(time));
+                            const auto [st, vol] = advance_inviscid_lateral(
+                                cells[i], base[i], left, right, q_lat, state_dt);
+                            updated = st;
+                            lat_net += 0.5 * static_cast<double>(vol);
+                            lat_gross += 0.5 * std::abs(static_cast<double>(vol));
+                        } else {
+                            Cell<T> inviscid = cells[i];
+                            inviscid.manning = T(0);
+                            updated = advance(inviscid, base[i], left, right, state_dt);
+                        }
                         if (!valid_state(updated)) {
                             invalid_rk_cells[tile] = 1;
                             return;
                         }
                         stage[i] = updated;
                     }
+                    tile_lat_net[tile] += lat_net;
+                    tile_lat_gross[tile] += lat_gross;
                 });
                 if (std::any_of(invalid_rk_cells.begin(), invalid_rk_cells.end(),
                                 [](unsigned char v) { return v != 0; })) {
@@ -276,11 +357,23 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                     const auto begin = tile * count / tiles;
                     const auto end = (tile + 1) * count / tiles;
                     T max_rate = 0;
+                    double lat_net = 0.0;
+                    double lat_gross = 0.0;
                     for (auto i = begin; i < end; ++i) {
                         const auto [left, right] = cell_fluxes(i);
-                        Cell<T> inviscid = cells[i];
-                        inviscid.manning = T(0);
-                        const auto euler = advance(inviscid, stage[i], left, right, state_dt);
+                        State<T> euler;
+                        if (has_source(i)) {
+                            const T q_lat = cell_lateral_q(i, static_cast<T>(time + dt));
+                            const auto [st, vol] = advance_inviscid_lateral(
+                                cells[i], stage[i], left, right, q_lat, state_dt);
+                            euler = st;
+                            lat_net += 0.5 * static_cast<double>(vol);
+                            lat_gross += 0.5 * std::abs(static_cast<double>(vol));
+                        } else {
+                            Cell<T> inviscid = cells[i];
+                            inviscid.manning = T(0);
+                            euler = advance(inviscid, stage[i], left, right, state_dt);
+                        }
                         if (!valid_state(euler)) {
                             invalid_rk_cells[tile] = 1;
                             return;
@@ -297,6 +390,8 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                         next[i] = updated;
                     }
                     max_rates[tile] = max_rate;
+                    tile_lat_net[tile] += lat_net;
+                    tile_lat_gross[tile] += lat_gross;
                 });
                 if (std::any_of(invalid_rk_cells.begin(), invalid_rk_cells.end(),
                                 [](unsigned char v) { return v != 0; })) {
@@ -372,15 +467,34 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                 run_tiles(tiles, [&](std::size_t tile) {
                     const auto begin = tile * count / tiles;
                     const auto end = (tile + 1) * count / tiles;
+                    double lat_net = 0.0;
+                    double lat_gross = 0.0;
                     for (auto i = begin; i < end; ++i) {
                         const auto [left, right] = cell_fluxes(i);
-                        const auto updated = advance(cells[i], current[i], left, right, state_dt);
+                        State<T> updated;
+                        if (has_source(i)) {
+                            const auto& cell = cells[i];
+                            const T q_lat = cell_lateral_q(i, static_cast<T>(time));
+                            auto [st, vol] = advance_inviscid_lateral(
+                                cell, current[i], left, right, q_lat, state_dt);
+                            if (cell.manning != T(0) && st.discharge != T(0) && st.area > T(0)) {
+                                st.discharge = detail::manning_discharge(
+                                    cell, st.area, st.discharge, depth(cell, st.area), state_dt);
+                            }
+                            updated = st;
+                            lat_net += static_cast<double>(vol);
+                            lat_gross += std::abs(static_cast<double>(vol));
+                        } else {
+                            updated = advance(cells[i], current[i], left, right, state_dt);
+                        }
                         if (!valid_state(updated)) {
                             invalid_cells[tile] = i;
                             return;
                         }
                         next[i] = updated;
                     }
+                    tile_lat_net[tile] += lat_net;
+                    tile_lat_gross[tile] += lat_gross;
                 });
                 const auto invalid = *std::min_element(invalid_cells.begin(), invalid_cells.end());
                 if (invalid != count) {
@@ -398,6 +512,11 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
         sample(input, cells, current, output);
     }
 
+    for (std::size_t tile = 0; tile < tiles; ++tile) {
+        output.boundary_volume += tile_lat_net[tile];
+        output.gross_boundary_volume += tile_lat_gross[tile];
+    }
+
     if constexpr (std::is_same_v<T, double>) {
         output.final = std::move(current);
     } else {
@@ -411,7 +530,7 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
 
 Result solve_cpu(const Case& input, const Options& options, Scheme scheme) {
     return solve(input, options, scheme, input.cells, input.initial, input.boundaries,
-                 input.boundary_samples);
+                 input.boundary_samples, input.sources);
 }
 
 Result solve_cpu_fp32(const Case& input, const Options& options, Scheme scheme) {
@@ -419,9 +538,11 @@ Result solve_cpu_fp32(const Case& input, const Options& options, Scheme scheme) 
     std::vector<State<float>> initial;
     std::vector<Boundary<float>> boundaries;
     std::vector<BoundarySample<float>> samples;
+    std::vector<LateralSource<float>> sources;
     cells.reserve(input.cells.size());
     initial.reserve(input.initial.size());
     boundaries.reserve(input.boundaries.size());
+    sources.reserve(input.sources.size());
     for (const auto cell : input.cells) {
         cells.emplace_back(cell.bed, cell.width, cell.side_slope, cell.dx, cell.manning, cell.cfl_dx);
     }
@@ -429,6 +550,17 @@ Result solve_cpu_fp32(const Case& input, const Options& options, Scheme scheme) 
     for (const auto bc : input.boundaries) {
         boundaries.emplace_back(bc.port, bc.kind, bc.base, bc.amplitude, bc.start, bc.duration,
                                 bc.first_sample, bc.sample_count);
+    }
+    for (const auto src : input.sources) {
+        sources.push_back({src.cell, src.reserved, static_cast<float>(src.base),
+                           static_cast<float>(src.amplitude), static_cast<float>(src.start),
+                           static_cast<float>(src.duration), static_cast<float>(src.scale),
+                           src.first_sample, src.sample_count});
+        if (!std::isfinite(sources.back().base) || !std::isfinite(sources.back().amplitude) ||
+            !std::isfinite(sources.back().start) || !std::isfinite(sources.back().duration) ||
+            !std::isfinite(sources.back().scale)) {
+            throw std::invalid_argument("lateral source exceeds FP32 range");
+        }
     }
     samples.reserve(input.boundary_samples.size());
     for (const auto point : input.boundary_samples) {
@@ -446,7 +578,15 @@ Result solve_cpu_fp32(const Case& input, const Options& options, Scheme scheme) 
             }
         }
     }
-    return solve(input, options, scheme, cells, std::move(initial), boundaries, samples);
+    for (const auto src : sources) {
+        for (Index j = 1; j < src.sample_count; ++j) {
+            const Index i = src.first_sample + j;
+            if (!(samples[i].time > samples[i - 1].time)) {
+                throw std::invalid_argument("lateral source series times are indistinguishable in FP32");
+            }
+        }
+    }
+    return solve(input, options, scheme, cells, std::move(initial), boundaries, samples, sources);
 }
 
 } // namespace hydro

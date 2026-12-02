@@ -27,6 +27,9 @@ static_assert(sizeof(HydroBoundary) == 48 && sizeof(HydroBoundary) == sizeof(hyd
 static_assert(sizeof(HydroBoundarySample) == 16 &&
               sizeof(HydroBoundarySample) == sizeof(hydro::BoundarySample<double>) &&
               alignof(HydroBoundarySample) == alignof(hydro::BoundarySample<double>));
+static_assert(sizeof(HydroLateralSource) == 56 &&
+              sizeof(HydroLateralSource) == sizeof(hydro::LateralSource<double>) &&
+              alignof(HydroLateralSource) == alignof(hydro::LateralSource<double>));
 static_assert(sizeof(HydroSample) == 16 && sizeof(HydroSample) == sizeof(hydro::Sample) &&
               alignof(HydroSample) == alignof(hydro::Sample));
 
@@ -44,6 +47,8 @@ static_assert(std::is_trivially_copyable_v<HydroBoundary> &&
               std::is_trivially_copyable_v<hydro::Boundary<double>>);
 static_assert(std::is_trivially_copyable_v<HydroBoundarySample> &&
               std::is_trivially_copyable_v<hydro::BoundarySample<double>>);
+static_assert(std::is_trivially_copyable_v<HydroLateralSource> &&
+              std::is_trivially_copyable_v<hydro::LateralSource<double>>);
 static_assert(std::is_trivially_copyable_v<HydroSample> &&
               std::is_trivially_copyable_v<hydro::Sample>);
 
@@ -177,6 +182,7 @@ int hydro_solve(const HydroCaseView* case_view,
         copy_array(input.gauges, case_view->gauges, case_view->gauge_count, "gauges");
         copy_array(input.boundary_samples, case_view->boundary_samples,
                    case_view->boundary_sample_count, "boundary_samples");
+        copy_array(input.sources, case_view->sources, case_view->source_count, "sources");
 
         hydro::Options opts;
         opts.duration = options->duration;

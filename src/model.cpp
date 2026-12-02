@@ -179,6 +179,40 @@ void validate(const Case& input, const Options& options) {
             throw std::invalid_argument("gauge references an invalid cell");
         }
     }
+    if (input.sources.size() >= port_bit) {
+        throw std::invalid_argument("too many lateral sources");
+    }
+    for (const auto& src : input.sources) {
+        if (src.cell >= count) {
+            throw std::invalid_argument("lateral source references an invalid cell");
+        }
+        if (!std::isfinite(src.base) || !std::isfinite(src.amplitude) ||
+            !std::isfinite(src.start) || !std::isfinite(src.duration) ||
+            !std::isfinite(src.scale) || src.duration < 0 ||
+            (src.amplitude != 0 && src.duration == 0)) {
+            throw std::invalid_argument("invalid lateral source hydrograph");
+        }
+        if (src.sample_count == 0) continue;
+        const std::size_t first = src.first_sample;
+        const std::size_t length = src.sample_count;
+        if (src.amplitude != 0 || length < 2 ||
+            input.boundary_samples.size() >= port_bit ||
+            first >= input.boundary_samples.size() ||
+            length > input.boundary_samples.size() - first) {
+            throw std::invalid_argument("invalid lateral source series span");
+        }
+        const auto end = first + length;
+        for (auto i = first; i < end; ++i) {
+            const auto sample = input.boundary_samples[i];
+            if (!std::isfinite(sample.time) || !std::isfinite(sample.value) ||
+                (i != first && !(sample.time > input.boundary_samples[i - 1].time))) {
+                throw std::invalid_argument("lateral source series needs finite values and increasing times");
+            }
+        }
+        if (input.boundary_samples[first].time > 0 || input.boundary_samples[end - 1].time < options.duration) {
+            throw std::invalid_argument("lateral source series must cover the simulation time");
+        }
+    }
 }
 
 namespace {

@@ -51,6 +51,18 @@ typedef struct HydroBoundarySample {
     double value;
 } HydroBoundarySample;
 
+typedef struct HydroLateralSource {
+    uint32_t cell;
+    uint32_t reserved;
+    double base;
+    double amplitude;
+    double start;
+    double duration;
+    double scale;
+    uint32_t first_sample;
+    uint32_t sample_count;
+} HydroLateralSource;
+
 typedef struct HydroSample {
     double stage;
     double discharge;
@@ -73,6 +85,8 @@ typedef struct HydroCaseView {
     size_t gauge_count;
     const HydroBoundarySample* boundary_samples;
     size_t boundary_sample_count;
+    const HydroLateralSource* sources;
+    size_t source_count;
 } HydroCaseView;
 
 enum HydroBackend {

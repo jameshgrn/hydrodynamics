@@ -407,6 +407,135 @@ void check_validation_and_port_errors(const std::filesystem::path& metallib, boo
     Case dry_junction = junction_case;
     dry_junction.initial[0] = {0.0, 0.0};
     expect_port_error(dry_junction, "dry junction port error");
+
+    const auto expect_invalid_case = [&](const Case& bad, std::string_view label) {
+        bool threw = false;
+        try {
+            validate(bad, opts);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw, label);
+    };
+
+    Case bad_src_cell = closed_reach(4, 50.0);
+    bad_src_cell.sources = {{4, 0, 1.0, 0.0, 0.0, 0.0, 1.0, 0, 0}};
+    expect_invalid_case(bad_src_cell, "validate rejects out-of-range lateral source cell");
+
+    Case bad_src_pulse = closed_reach(4, 50.0);
+    bad_src_pulse.sources = {{0, 0, 0.0, 1.0, 0.0, 0.0, 1.0, 0, 0}};
+    expect_invalid_case(bad_src_pulse, "validate rejects lateral pulse with zero duration");
+
+    Case bad_src_series = closed_reach(4, 50.0);
+    bad_src_series.boundary_samples = {{0.0, 1.0}, {30.0, 2.0}};
+    bad_src_series.sources = {{0, 0, 0.0, 0.0, 0.0, 0.0, 1.0, 0, 2}};
+    expect_invalid_case(bad_src_series, "validate rejects lateral series not covering duration");
+}
+
+void check_lateral_sources(const std::filesystem::path& metallib, bool use_metal, Scheme scheme) {
+    Options opts;
+    opts.duration = 600.0;
+    opts.sample_interval = 60.0;
+    opts.max_step = 2.0;
+    opts.cpu_threads = 1;
+
+    Case lat_case = closed_reach(64, 50.0);
+    for (auto& cell : lat_case.cells) {
+        cell.width = 10.0;
+        cell.side_slope = 0.5;
+        cell.manning = 0.03;
+    }
+    for (auto& state : lat_case.initial) {
+        state.area = 25.0;
+    }
+    lat_case.boundary_samples = {{0.0, 0.0}, {120.0, 8.0}, {360.0, 4.0}, {600.0, 0.0}};
+    lat_case.sources = {
+        {10, 0, 0.0, 0.0, 0.0, 0.0, 1.5, 0, 4},
+        {10, 0, 0.5, 3.0, 60.0, 300.0, 1.0, 0, 0},
+        {20, 0, -0.5, -2.0, 90.0, 360.0, 1.0, 0, 0},
+    };
+    validate(lat_case, opts);
+
+    const Result cpu = solve_cpu(lat_case, opts, scheme);
+    const Result cpu_fp32 = solve_cpu_fp32(lat_case, opts, scheme);
+    const double cpu_budget = mass_error(lat_case, cpu);
+    const double fp32_budget = mass_error(lat_case, cpu_fp32);
+    std::cout << "FP64 " << (scheme == Scheme::second_order ? "second-order" : "first-order")
+              << " lateral inflow/diversion water balance " << cpu_budget << '\n';
+    require(cpu_budget < 1e-12, "FP64 lateral inflow/diversion water balance");
+    require(fp32_budget < 1e-5, "FP32 lateral inflow/diversion water balance");
+    require(cpu.gross_boundary_volume > std::abs(cpu.boundary_volume),
+            "lateral gross volume exceeds net volume with inflow and diversion");
+    if (use_metal) {
+        const Result gpu = solve_metal(lat_case, opts, metallib, scheme);
+        const double gpu_budget = mass_error(lat_case, gpu);
+        std::cout << "Metal " << (scheme == Scheme::second_order ? "second-order" : "first-order")
+                  << " lateral inflow/diversion water balance " << gpu_budget << '\n';
+        require(gpu_budget < 1e-5, "Metal lateral inflow/diversion water balance");
+        require(std::abs(gpu.boundary_volume - cpu.boundary_volume)
+                    / std::max(1.0, std::abs(cpu.boundary_volume)) < 1e-4,
+                "Metal FP64 lateral volume agreement");
+        compare_final_states(lat_case, gpu, cpu);
+    }
+
+    Case tank = closed_reach(20, 25.0);
+    for (auto& cell : tank.cells) {
+        cell.width = 10.0;
+        cell.manning = 0.03;
+    }
+    for (auto& state : tank.initial) {
+        state.area = 5.0;
+    }
+    for (Index i = 0; i < 20; ++i) {
+        tank.sources.push_back({i, 0, -5.0, 0.0, 0.0, 120.0, 1.0, 0, 0});
+    }
+    Options drain_opts;
+    drain_opts.duration = 120.0;
+    drain_opts.sample_interval = 30.0;
+    drain_opts.max_step = 2.0;
+    drain_opts.cpu_threads = 1;
+    validate(tank, drain_opts);
+
+    const auto check_tank_dry = [&](const Result& res, bool fp32) {
+        const double budget = mass_error(tank, res);
+        for (const auto& st : res.final) {
+            if (scheme == Scheme::first_order) {
+                require(st.area == 0.0 && st.discharge == 0.0, "drained tank cell reaches exact zero");
+            } else {
+                require(st.area >= 0.0 && st.area < 1e-8 && st.discharge == 0.0,
+                        "second-order drained tank cell decays below dry film");
+            }
+        }
+        require(std::abs(res.boundary_volume - (-2500.0)) < (fp32 ? 1e-2 : 1e-6),
+                "drained tank realized lateral sink volume");
+        require(budget < (fp32 ? 1e-5 : 1e-12), "drained tank water balance");
+    };
+    check_tank_dry(solve_cpu(tank, drain_opts, scheme), false);
+    check_tank_dry(solve_cpu_fp32(tank, drain_opts, scheme), true);
+    if (use_metal) {
+        check_tank_dry(solve_metal(tank, drain_opts, metallib, scheme), true);
+    }
+
+    Case partial_tank = closed_reach(20, 25.0);
+    for (auto& cell : partial_tank.cells) {
+        cell.width = 10.0;
+        cell.manning = 0.03;
+    }
+    for (auto& state : partial_tank.initial) {
+        state.area = 10.0;
+    }
+    for (Index i : {8u, 9u, 10u}) {
+        partial_tank.sources.push_back({i, 0, -40.0, 0.0, 0.0, 120.0, 1.0, 0, 0});
+    }
+    validate(partial_tank, drain_opts);
+    require(mass_error(partial_tank, solve_cpu(partial_tank, drain_opts, scheme)) < 1e-12,
+            "FP64 localized strong sink water balance");
+    require(mass_error(partial_tank, solve_cpu_fp32(partial_tank, drain_opts, scheme)) < 1e-5,
+            "FP32 localized strong sink water balance");
+    if (use_metal) {
+        require(mass_error(partial_tank, solve_metal(partial_tank, drain_opts, metallib, scheme)) < 1e-5,
+                "Metal localized strong sink water balance");
+    }
 }
 
 void check_discordant_junction(const std::filesystem::path& metallib, bool use_metal) {
@@ -565,6 +694,7 @@ void verify(const std::filesystem::path& metallib, bool use_metal) {
     check_validation_and_port_errors(metallib, use_metal);
     check_discordant_junction(metallib, use_metal);
     check_steady_manning(metallib, use_metal, Scheme::first_order);
+    check_lateral_sources(metallib, use_metal, Scheme::first_order);
     Options options;
     options.cpu_threads = 1;
     const Case inflow = sampled_inflow();
@@ -688,6 +818,7 @@ void verify_second_order(const std::filesystem::path& metallib, bool use_metal) 
     }
 
     check_steady_manning(metallib, use_metal, Scheme::second_order);
+    check_lateral_sources(metallib, use_metal, Scheme::second_order);
 
     options.duration = 12.0 * 3600.0;
     options.sample_interval = 120.0;

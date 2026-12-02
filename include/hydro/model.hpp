@@ -17,6 +17,7 @@ struct Case {
     std::vector<Boundary<double>> boundaries;
     std::vector<Index> gauges;
     std::vector<BoundarySample<double>> boundary_samples;
+    std::vector<LateralSource<double>> sources;
 };
 
 struct Options {

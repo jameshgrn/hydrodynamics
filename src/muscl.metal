@@ -101,6 +101,11 @@ kernel void rk_predict(device const Cell<float>* cells [[buffer(cell_slot)]],
                        device const Clock& clock [[buffer(clock_slot)]],
                        device const float* area_err_in [[buffer(area_err_in_slot)]],
                        device float* delta_area_out [[buffer(rk_delta_area_slot)]],
+                       device const uint* source_bits [[buffer(source_bits_slot)]],
+                       device const SourceSpan* source_spans [[buffer(source_span_slot)]],
+                       device const LateralSource<float>* sources [[buffer(source_slot)]],
+                       device const BoundarySample<float>* samples [[buffer(boundary_sample_slot)]],
+                       device Volume* volumes [[buffer(volume_slot)]],
                        device atomic_uint& errors [[buffer(error_slot)]],
                        uint gid [[thread_position_in_grid]],
                        uint tid [[thread_index_in_threadgroup]],
@@ -161,11 +166,35 @@ kernel void rk_predict(device const Cell<float>* cells [[buffer(cell_slot)]],
             left = {face.mass, face.right_momentum};
         }
         const float ratio = dt / cell.dx;
-        const float delta_a = ratio * (left.mass - right.mass);
+        const float delta_a_face = ratio * (left.mass - right.mass);
         float a = stage_state.area;
         float err = area_err_in[cell_index];
-        accumulate(delta_a, a, err);
+        float delta_a_total = delta_a_face;
         float q = stage_state.discharge + ratio * (left.momentum - right.left_momentum);
+        if (options.sources != 0 && has_cell_source(cell_index, options.sources, source_bits)) {
+            const float q_lat = cell_lateral_q(cell_index, clock.forcing_time, options.sources,
+                                               source_bits, source_spans, sources, samples);
+            const float true_start_a = max(0.0f, stage_state.area - err);
+            const float a_avail = max(0.0f, true_start_a + delta_a_face);
+            const float u = hydro::detail::water(cell, stage_state).u;
+            const auto lat = hydro::detail::resolve_lateral(cell, u, a_avail, q_lat, dt);
+            if (lat.clamped_to_dry) {
+                a = 0.0f;
+                delta_a_total = -true_start_a;
+            } else {
+                delta_a_total = delta_a_face + lat.delta_area;
+                accumulate(delta_a_total, a, err);
+            }
+            q += lat.delta_discharge;
+            const auto span = source_spans[cell_index];
+            const uint vol_idx = options.boundaries + span.volume_slot;
+            auto vol = volumes[vol_idx];
+            accumulate(0.5f * lat.volume, vol.net, vol.net_error);
+            accumulate(0.5f * abs(lat.volume), vol.gross, vol.gross_error);
+            volumes[vol_idx] = vol;
+        } else {
+            accumulate(delta_a_total, a, err);
+        }
         if (a >= 0.0f && a <= area(cell, hydro::detail::dry_depth<float>())) {
             q = 0.0f;
         }
@@ -174,7 +203,7 @@ kernel void rk_predict(device const Cell<float>* cells [[buffer(cell_slot)]],
             atomic_fetch_or_explicit(&errors, invalid_rk_stage, memory_order_relaxed);
         }
         output[cell_index] = next;
-        delta_area_out[cell_index] = delta_a;
+        delta_area_out[cell_index] = delta_a_total;
     }
 }
 
@@ -190,6 +219,11 @@ kernel void rk_finish(device const Cell<float>* cells [[buffer(cell_slot)]],
                       device float* area_err_out [[buffer(area_err_out_slot)]],
                       device const float* delta_area_in [[buffer(rk_delta_area_slot)]],
                       device float* partials [[buffer(partial_slot)]],
+                      device const uint* source_bits [[buffer(source_bits_slot)]],
+                      device const SourceSpan* source_spans [[buffer(source_span_slot)]],
+                      device const LateralSource<float>* sources [[buffer(source_slot)]],
+                      device const BoundarySample<float>* samples [[buffer(boundary_sample_slot)]],
+                      device Volume* volumes [[buffer(volume_slot)]],
                       device atomic_uint& errors [[buffer(error_slot)]],
                       uint gid [[thread_position_in_grid]],
                       uint tid [[thread_index_in_threadgroup]],
@@ -253,9 +287,26 @@ kernel void rk_finish(device const Cell<float>* cells [[buffer(cell_slot)]],
             left = {face.mass, face.right_momentum};
         }
         const float ratio = dt / cell.dx;
-        const float delta_a2 = ratio * (left.mass - right.mass);
-        const float euler_area = stage_state.area + delta_a2;
+        const float delta_a_face2 = ratio * (left.mass - right.mass);
+        float delta_a2 = delta_a_face2;
+        float euler_area = stage_state.area + delta_a2;
         float euler_q = stage_state.discharge + ratio * (left.momentum - right.left_momentum);
+        if (options.sources != 0 && has_cell_source(cell_index, options.sources, source_bits)) {
+            const float q_lat2 = cell_lateral_q(cell_index, clock.forcing_time + dt, options.sources,
+                                                source_bits, source_spans, sources, samples);
+            const float a_avail2 = max(0.0f, stage_state.area + delta_a_face2);
+            const float u2 = hydro::detail::water(cell, stage_state).u;
+            const auto lat2 = hydro::detail::resolve_lateral(cell, u2, a_avail2, q_lat2, dt);
+            delta_a2 = lat2.clamped_to_dry ? -max(0.0f, stage_state.area) : (delta_a_face2 + lat2.delta_area);
+            euler_area = lat2.clamped_to_dry ? 0.0f : (stage_state.area + delta_a2);
+            euler_q += lat2.delta_discharge;
+            const auto span = source_spans[cell_index];
+            const uint vol_idx = options.boundaries + span.volume_slot;
+            auto vol = volumes[vol_idx];
+            accumulate(0.5f * lat2.volume, vol.net, vol.net_error);
+            accumulate(0.5f * abs(lat2.volume), vol.gross, vol.gross_error);
+            volumes[vol_idx] = vol;
+        }
         if (euler_area >= 0.0f && euler_area <= area(cell, hydro::detail::dry_depth<float>())) {
             euler_q = 0.0f;
         }
