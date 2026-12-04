@@ -10,10 +10,35 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.sacramento_delta.sword_prior import (  # noqa: E402
+    _apex_anchored_estuarine_depths,
     _extract_dead_end_shunt_components,
     _isotonic_increasing,
     compute_metrics,
 )
+import pytest  # noqa: E402
+
+
+def test_apex_anchored_estuarine_depths_scales_monotonically_and_caps_estuary_flaring() -> None:
+    w_apex = 178.1
+    d_apex = 7.79
+    widths = np.array([38.0, 52.0, 76.0, 178.1, 240.435, 650.0], dtype=np.float64)
+
+    depths = _apex_anchored_estuarine_depths(widths, w_apex, d_apex)
+    assert depths.shape == widths.shape
+    # Apex width reproduces apex depth identically
+    assert np.isclose(depths[3], d_apex)
+    # Narrower distributary sloughs get shallower bankfull depths than the mainstem apex (monotonic)
+    assert depths[0] < depths[1] < depths[2] < depths[3]
+    assert 3.8 < depths[0] < 5.5
+    # Flared lower-estuary widths above 1.35 * w_apex saturate cleanly at the cap depth
+    expected_cap = d_apex * (1.35 ** (0.38 / 0.85))
+    assert np.isclose(depths[4], expected_cap)
+    assert np.isclose(depths[5], expected_cap)
+
+    with pytest.raises(ValueError, match="positive apex width"):
+        _apex_anchored_estuarine_depths(widths, 0.0, d_apex)
+    with pytest.raises(ValueError, match="w90_arr > 0"):
+        _apex_anchored_estuarine_depths(np.array([50.0, -5.0]), w_apex, d_apex)
 
 
 def test_isotonic_increasing_removes_nonmonotone_hump_and_preserves_order() -> None:
