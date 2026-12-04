@@ -321,3 +321,137 @@ def test_datetime64_epoch_imperative_tabular_duckdb_polars_xarray_and_bundles(tm
                 "value": [10.0, 12.0],
             },
         )
+
+
+def test_serial_sliver_coalescing_physics_remapping_and_edges() -> None:
+    """Verify min_reach_length_m coalesces headwater, interior, confluence-stub, and outlet slivers."""
+    reaches = {
+        "reach": [
+            "m_head_sliver",
+            "m_upper",
+            "m_mid_sliver",
+            "m_mid",
+            "t_main",
+            "t_mouth_sliver",
+            "m_lower",
+            "m_out_sliver",
+        ],
+        "from_node": [0, 1, 2, 3, 20, 21, 10, 11],
+        "to_node": [1, 2, 3, 10, 21, 10, 11, 12],
+        "slope": [4e-4] * 8,
+        "width": [40.0, 40.0, 40.0, 40.0, 20.0, 20.0, 55.0, 55.0],
+        "manning": [0.03] * 8,
+        "geometry": [
+            LineString([(0.0, 0.0), (30.0, 0.0)]),
+            LineString([(30.0, 0.0), (1000.0, 0.0)]),
+            LineString([(1000.0, 0.0), (1025.0, 0.0)]),
+            LineString([(1025.0, 0.0), (2000.0, 0.0)]),
+            LineString([(2000.0, 800.0), (2000.0, 45.0)]),
+            LineString([(2000.0, 45.0), (2000.0, 0.0)]),
+            LineString([(2000.0, 0.0), (2960.0, 0.0)]),
+            LineString([(2960.0, 0.0), (3000.0, 0.0)]),
+        ],
+    }
+    boundaries = {
+        "reach": ["m_head_sliver", "t_main", "m_out_sliver"],
+        "end": ["left", "left", "right"],
+        "kind": ["discharge", "discharge", "stage"],
+        "base": [60.0, 25.0, 3.5],
+        "amplitude": [20.0, 0.0, 0.0],
+        "start": [0.0, 0.0, 0.0],
+        "duration": [900.0, 0.0, 0.0],
+    }
+    sources = {
+        "name": ["sliver_runoff", "lower_span"],
+        "reach": ["m_mid_sliver", "m_lower"],
+        "base": [5.0, 3.0],
+        "start_m": [None, 100.0],
+        "end_m": [None, 500.0],
+    }
+    gauges = {
+        "name": ["g_mid", "g_trib_mouth", "g_out"],
+        "x": [1500.0, 2000.0, 2800.0],
+        "y": [4.0, 20.0, -3.0],
+    }
+
+    net_raw = hydro.Network.from_hydrography(
+        reaches,
+        max_dx=250.0,
+        min_reach_length_m=0.0,
+        outlet_bed=0.0,
+        boundaries=boundaries,
+        sources=sources,
+        gauges=gauges,
+        max_snap_distance_m=25.0,
+    )
+    net_coal = hydro.Network.from_hydrography(
+        reaches,
+        max_dx=250.0,
+        min_reach_length_m=150.0,
+        outlet_bed=0.0,
+        boundaries=boundaries,
+        sources=sources,
+        gauges=gauges,
+        max_snap_distance_m=25.0,
+    )
+
+    case_raw = net_raw.to_case()
+    case_coal = net_coal.to_case()
+    assert float(case_raw.cells["dx"].min()) == pytest.approx(25.0)
+    assert float(case_coal.cells["dx"].min()) >= 150.0
+    assert len(net_coal._reaches) == 4  # 4 slivers (< 150 m) absorbed; 4 long reaches preserved
+
+    net_raw.warm_start()
+    net_coal.warm_start()
+    res_raw = net_raw.solve(duration=3600.0, sample_interval=300.0, backend="cpu", scheme="second")
+    res_coal = net_coal.solve(duration=3600.0, sample_interval=300.0, backend="cpu", scheme="second")
+
+    # Coalescing 25-45 m slivers into ~250 m cells cuts explicit RK2 steps dramatically while matching physics.
+    assert res_coal.steps < 0.25 * res_raw.steps
+    assert res_coal.discharge[0, 2] == pytest.approx(60.0 + 25.0 + 5.0 + 3.0, abs=0.05)
+    assert res_coal.discharge[-1, 2] == pytest.approx(60.0 + 25.0 + 5.0 + 3.0, abs=0.25)
+    assert np.allclose(res_coal.stage, res_raw.stage, atol=0.02)
+    assert np.allclose(res_coal.discharge, res_raw.discharge, rtol=0.02, atol=0.5)
+
+    # Short coupler between two degree-3 junctions must NOT collapse across junctions.
+    coupler_reaches = {
+        "reach": ["in1", "in2", "coupler", "out1", "out2"],
+        "from_node": [0, 1, 2, 3, 3],
+        "to_node": [2, 2, 3, 4, 5],
+        "length_m": [400.0, 400.0, 50.0, 400.0, 400.0],
+        "bed": [0.0] * 5,
+        "width": [20.0] * 5,
+    }
+    coupler_b = {
+        "reach": ["in1", "in2", "out1", "out2"],
+        "end": ["left", "left", "right", "right"],
+        "kind": ["discharge", "discharge", "stage", "stage"],
+        "base": [15.0, 15.0, 2.5, 2.5],
+    }
+    net_coupler = hydro.Network.from_hydrography(
+        coupler_reaches,
+        max_dx=200.0,
+        min_reach_length_m=150.0,
+        boundaries=coupler_b,
+    )
+    assert "coupler" in net_coupler._reaches
+    assert len(net_coupler._reaches) == 5
+
+    # Single short reach stays intact; negative/NaN min_reach_length_m fails fast.
+    single = hydro.Network.from_hydrography(
+        {"reach": ["only"], "length_m": [40.0], "bed": [0.0], "width": [10.0]},
+        min_reach_length_m=200.0,
+        boundaries={"reach": ["only", "only"], "end": ["left", "right"], "kind": ["wall", "wall"]},
+    )
+    assert len(single._reaches) == 1
+
+    with pytest.raises(ValueError, match="min_reach_length_m"):
+        hydro.Network.from_hydrography(
+            {"reach": ["only"], "length_m": [40.0], "bed": [0.0], "width": [10.0]},
+            min_reach_length_m=-10.0,
+        )
+    with pytest.raises(ValueError, match="min_reach_length_m"):
+        hydro.Network.from_hydrography(
+            {"reach": ["only"], "length_m": [40.0], "bed": [0.0], "width": [10.0]},
+            min_reach_length_m=float("nan"),
+        )

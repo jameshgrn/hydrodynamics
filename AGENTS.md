@@ -60,7 +60,7 @@ ds = res.to_xarray()  # or res.to_dataframe(), res.to_polars(), res.to_arrow()
 ### 2. Tabular & Hydrography Input (`Network.from_tables` / `Network.from_hydrography`)
 
 Pass dicts, Pandas/Polars/GeoPandas DataFrames, PyArrow tables, or DuckDB relations (with optional `epoch=...` or `timestamp` columns in `boundary_series` / `source_series` so `Result` / `EnsembleResult` carry UTC `timestamps`):
-- `Network.from_hydrography(reaches, max_dx=500.0, ...)`: discretizes 1-row-per-reach tables (`reach`, `width`, `length_m` or metric `LineString` `geometry`, `from_node`/`to_node` or `to_reach`, and `slope` [topologically integrated from `outlet_bed`] or `up_bed`/`dn_bed` or `bed`) and snaps `Point` / `(x, y)` `gauges`, `sources`, and `source_series` onto reach centerlines.
+- `Network.from_hydrography(reaches, max_dx=500.0, min_reach_length_m=0.0, ...)`: discretizes 1-row-per-reach tables (`reach`, `width`, `length_m` or metric `LineString` `geometry`, `from_node`/`to_node` or `to_reach`, and `slope` [topologically integrated from `outlet_bed`] or `up_bed`/`dn_bed` or `bed`), optionally coalesces short serial sliver reaches (`< min_reach_length_m`), and snaps `Point` / `(x, y)` `gauges`, `sources`, and `source_series` onto reach centerlines.
 - `cells` (required for `from_tables`): `reach`, `dx`, `bed`, `width`, `initial_stage` (or `initial_area`), optional `cell_index`, `side_slope`, `manning`, `initial_discharge`.
 - Topology (pass `reaches` **or** explicit `junctions`/`links`):
   - `reaches`: `reach` plus either (`from_node`, `to_node`) or directed `to_reach` (scalar, list, or multi-row edge list; degree-1 external ports, degree-2 cell-to-cell serial links, degree-3 junctions, degree-4+ auto-split into 3-way junctions).

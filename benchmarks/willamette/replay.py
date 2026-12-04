@@ -437,6 +437,7 @@ def build_willamette_case(
 
     net = hydro.Network.from_hydrography(
         reaches_gdf,
+        min_reach_length_m=200.0,
         boundary_series=boundary_series_df,
         gauges=eval_gauges_gdf,
         max_snap_distance_m=250.0,
