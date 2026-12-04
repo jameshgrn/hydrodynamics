@@ -9,7 +9,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks.sacramento_delta.sword_prior import _isotonic_increasing, compute_metrics  # noqa: E402
+from benchmarks.sacramento_delta.sword_prior import (  # noqa: E402
+    _extract_dead_end_shunt_components,
+    _isotonic_increasing,
+    compute_metrics,
+)
 
 
 def test_isotonic_increasing_removes_nonmonotone_hump_and_preserves_order() -> None:
@@ -62,3 +66,33 @@ def test_compute_metrics_reversing_tidal_series() -> None:
     assert np.isclose(m["rmse"], 0.0)
     assert np.isclose(m["anom_rmse"], 0.0)
     assert m["obs_min"] < -500.0
+
+
+def test_extract_dead_end_shunt_components_prunes_short_leaves_and_rejects_loops() -> None:
+    core_nodes = {10, 20, 30}
+    boundary_nodes = {99}
+    candidates = [
+        # Valid dead-end tree rooted at core node 10: trunk 10->101 (1500m), branch 101->102 (1200m),
+        # plus cascading short stubs 101->103 (400m) -> 104 (300m) that must both be pruned (< 800m)
+        (1, 10, 101, 1500.0),
+        (2, 101, 102, 1200.0),
+        (3, 101, 103, 400.0),
+        (4, 103, 104, 300.0),
+        # Unmodeled cross-weir bypass loop touching TWO core nodes (20 and 30) -> must be rejected
+        (5, 20, 201, 3000.0),
+        (6, 201, 30, 3000.0),
+        # Component touching an external boundary port (99) -> must be rejected
+        (7, 10, 301, 2500.0),
+        (8, 301, 99, 2500.0),
+        # Short dead-end stub (< 2000m total) -> must be rejected
+        (9, 20, 401, 1200.0),
+    ]
+
+    comps = _extract_dead_end_shunt_components(
+        candidates,
+        core_nodes,
+        boundary_nodes,
+        min_leaf_m=800.0,
+        min_component_m=2000.0,
+    )
+    assert comps == [(10, [1, 2])]

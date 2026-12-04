@@ -88,6 +88,8 @@ void validate(const Case& input, const Options& options) {
             !std::isfinite(cell.dx) || cell.dx <= 0 ||
             !std::isfinite(cell.cfl_dx) || cell.cfl_dx <= 0 || cell.cfl_dx > cell.dx ||
             !std::isfinite(cell.manning) || cell.manning < 0 ||
+            !std::isfinite(cell.storage_depth) || cell.storage_depth < 0 ||
+            !std::isfinite(cell.storage_slope) || cell.storage_slope < 0 ||
             !std::isfinite(state.area) || state.area < 0 || !std::isfinite(state.discharge) ||
             (state.area == 0 && state.discharge != 0)) {
             throw std::invalid_argument("invalid section or initial state at cell " + std::to_string(i));
@@ -255,8 +257,9 @@ std::string describe_adjacent_failure(Cell<T> cell, State<T> st, Port port) {
                " m, bed=" + fmt6(static_cast<double>(cell.bed)) +
                " m); open ports require depth > 1e-5 m and Fr < 1";
     }
+    const T a_conv = conveyance_area(cell, w.h);
     const T top_width = cell.width + T(2) * cell.side_slope * w.h;
-    const T c = detail::sqrt(detail::gravity<T>() * st.area / top_width);
+    const T c = detail::sqrt(detail::gravity<T>() * a_conv / top_width);
     const T absu = detail::fabs(w.u);
     if (!std::isfinite(c) || !std::isfinite(w.u) || !(absu < c)) {
         const double fr = c > T(0) ? static_cast<double>(absu / c) :
@@ -318,7 +321,8 @@ std::string diagnose_in_precision(const Case& input, const std::vector<State<dou
     for (const auto& c : input.cells) {
         cells.push_back({static_cast<T>(c.bed), static_cast<T>(c.width),
                          static_cast<T>(c.side_slope), static_cast<T>(c.dx),
-                         static_cast<T>(c.manning), static_cast<T>(c.cfl_dx)});
+                         static_cast<T>(c.manning), static_cast<T>(c.cfl_dx),
+                         static_cast<T>(c.storage_depth), static_cast<T>(c.storage_slope)});
     }
     for (const auto& s : state_d) {
         states.push_back({static_cast<T>(s.area), static_cast<T>(s.discharge)});

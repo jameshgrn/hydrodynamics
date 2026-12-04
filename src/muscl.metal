@@ -305,7 +305,7 @@ kernel void rk_finish(device const Cell<float>* cells [[buffer(cell_slot)]],
         const auto upd2 = hydro::imex_stage2<true>(
             cell, u0, carry.q_part, carry.theta, combined_area, euler_area, dq2, dt);
         const State<float> next = upd2.state;
-        rate = checked_rate(next, hydro::detail::rate(cell, hydro::detail::water(upd2.h, next)), errors);
+        rate = checked_rate(next, hydro::detail::rate(cell, hydro::detail::water(cell, upd2.h, next)), errors);
         output[cell_index] = next;
         area_err_out[cell_index] = err;
     }

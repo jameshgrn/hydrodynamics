@@ -25,7 +25,7 @@ def test_struct_dtypes_and_missing_library(monkeypatch: pytest.MonkeyPatch, tmp_
         hydro.BOUNDARY_SAMPLE_DTYPE.itemsize,
         hydro.SAMPLE_DTYPE.itemsize,
     )
-    assert sizes == (48, 16, 8, 8, 12, 48, 16, 16)
+    assert sizes == (64, 16, 8, 8, 12, 48, 16, 16)
 
     missing_lib = tmp_path / "does_not_exist.dylib"
     monkeypatch.setenv("HYDRO_LIB", str(missing_lib))

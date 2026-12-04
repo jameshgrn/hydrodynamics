@@ -38,7 +38,7 @@ inline IMEXStage1<T> imex_stage1(Cell<T> cell, State<T> u0, T a1, T dq1, T dt) {
     T c_stage1 = T(0);
     if (u0.area > dry_a) {
         const T h0 = depth(cell, u0.area);
-        c_stage1 = detail::manning_coeff(cell, u0.area, h0);
+        c_stage1 = detail::manning_coeff(cell, h0);
         if (u0.discharge != T(0)) {
             const T abs_q0 = detail::fabs(u0.discharge);
             const T xi = dt * c_stage1 * abs_q0;
@@ -47,7 +47,7 @@ inline IMEXStage1<T> imex_stage1(Cell<T> cell, State<T> u0, T a1, T dq1, T dt) {
         }
     } else if (q1_exp != T(0)) {
         const T h1 = depth(cell, a1);
-        c_stage1 = detail::manning_coeff(cell, a1, h1);
+        c_stage1 = detail::manning_coeff(cell, h1);
     }
     const T q1 = q1_exp == T(0) ? T(0) : detail::solve_quadratic_drag(q1_exp, dt * c_stage1);
     const T q_part = u0.discharge + T(0.5) * dq1 - (T(1) - theta) * dt * d0;
@@ -67,7 +67,7 @@ inline detail::UpdatedCell<T> imex_stage2(Cell<T> cell, State<T> u0,
         const T q2 = euler_area <= dry_a ? T(0.5) * u0.discharge : (q_part + T(0.5) * dq2);
         return {{a2, q2}, h2};
     }
-    const T c2 = detail::manning_coeff(cell, a2, h2);
+    const T c2 = detail::manning_coeff(cell, h2);
     if (euler_area <= dry_a) {
         const T q2 = detail::solve_quadratic_drag(T(0.5) * u0.discharge, T(0.5) * dt * c2);
         return {{a2, q2}, h2};
@@ -118,25 +118,30 @@ inline ReconstructedFace<T> extrapolate(Cell<T> cell, detail::Water<T> water,
     const T delta_p = detail::gravity<T>() * (h - equilibrium_depth) *
         (T(0.5) * width * (h + equilibrium_depth) +
          (side / T(3)) * (h * h + h * equilibrium_depth + equilibrium_depth * equilibrium_depth));
-    return {bed, width, side, h, water.u + slopes.velocity * offset, delta_p};
+    return {bed, width, side, h, water.u + slopes.velocity * offset, delta_p,
+            cell.storage_depth, cell.storage_slope};
 }
 
 template<class T>
 inline bool safe_face(ReconstructedFace<T> face, detail::Water<T> center,
                       T max_velocity_change) {
     return face.width > T(0) && face.side_slope >= T(0) &&
+        face.storage_depth >= T(0) && face.storage_slope >= T(0) &&
         face.depth > detail::dry_depth<T>() && face.depth <= T(2) * center.h &&
         detail::fabs(face.velocity - center.u) <= max_velocity_change &&
         detail::isfinite_val(face.pressure_correction);
 }
 
 template<class T> inline Cell<T> face_geometry(ReconstructedFace<T> face) {
-    return {face.bed, face.width, face.side_slope, T(0), T(0), T(0)};
+    return {face.bed, face.width, face.side_slope, T(0), T(0), T(0),
+            face.storage_depth, face.storage_slope};
 }
 
 template<class T> inline State<T> face_state(ReconstructedFace<T> face) {
-    const T a = face.depth * (face.width + face.side_slope * face.depth);
-    return {a, a * face.velocity};
+    const auto geom = face_geometry(face);
+    const T a_total = area(geom, face.depth);
+    const T a_conv = conveyance_area(geom, face.depth);
+    return {a_total, a_conv * face.velocity};
 }
 
 template<class T>
@@ -145,7 +150,8 @@ inline CellReconstruction<T> reconstruct_cell(Cell<T> cell, State<T> state,
                                               bool has_right, Cell<T> right, State<T> right_state) {
     const auto water = detail::water(cell, state);
     const ReconstructedFace<T> center{cell.bed, cell.width, cell.side_slope,
-                                      water.h, water.u, T(0)};
+                                      water.h, water.u, T(0),
+                                      cell.storage_depth, cell.storage_slope};
     const auto wl = has_left ? detail::water(left, left_state) : water;
     const auto wr = has_right ? detail::water(right, right_state) : water;
     const T wet_limit = T(10) * detail::dry_depth<T>();
@@ -173,9 +179,9 @@ inline CellReconstruction<T> reconstruct_cell(Cell<T> cell, State<T> state,
     const T max_du = T(0.5) * detail::sqrt(g * water.h);
     const T al = face_state(fl).area;
     const T ar = face_state(fr).area;
-    const T center_speed = detail::fabs(water.u) + detail::sqrt(g * water.h);
-    const T left_speed = detail::fabs(fl.velocity) + detail::sqrt(g * fl.depth);
-    const T right_speed = detail::fabs(fr.velocity) + detail::sqrt(g * fr.depth);
+    const T center_speed = detail::rate_speed(cell, water);
+    const T left_speed = detail::rate_speed(face_geometry(fl), {fl.depth, fl.velocity});
+    const T right_speed = detail::rate_speed(face_geometry(fr), {fr.depth, fr.velocity});
     const T face_speed = detail::larger(left_speed, right_speed);
     if (!safe_face(fl, water, max_du) || !safe_face(fr, water, max_du) ||
         (al + ar) * face_speed > T(2.15) * state.area * center_speed) {

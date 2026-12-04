@@ -1,6 +1,6 @@
 # Northern Sacramento River Delta — Distributary Partitioning & Tidal Flow Reversals (Zero-ADCP SWORD + `rivercircuits` + `BASED`)
 
-Blind unsteady 1D Saint-Venant validation across a **48-COMID (`37` coalesced reaches via `min_reach_length_m=200.0`, `127.6 km` channel length in `EPSG:32610`, `8` three-way junctions, `2` closed island loops, and `3` tidal stage boundaries)** multi-loop distributary network in the Northern Sacramento–San Joaquin Delta (`January 28 – February 13, 2025` UTC) parameterized **without a single local USGS ADCP channel transect**.
+Blind unsteady 1D Saint-Venant validation across a **64-COMID (`48` core distributary `COMID`s + `16` open-water dead-end tidal shunt slough `COMID`s, `53` coalesced reaches via `min_reach_length_m=200.0`, `173.3 km` channel length in `EPSG:32610`, `12` three-way junctions, `4` reflecting wall boundaries, `2` closed island loops, and `3` tidal stage boundaries)** multi-loop distributary network in the Northern Sacramento–San Joaquin Delta (`January 28 – February 13, 2025` UTC) parameterized **without a single local USGS ADCP channel transect**.
 
 ## Experimental Design
 
@@ -18,7 +18,8 @@ The 16-day window spans two distinct physical regimes in one continuous run:
 
 1. **Remote-sensing channel widths (`SWORD v17c` + `NHDArea` bank polygons)**: Matches `23` mainstem/slough `COMID`s by multi-point centerline proximity (`<= 140 m`) to SWORD v17c (`width_obs_p10..p90`, `wse_obs_p10..p90`, `slope_obs_adj`, `slope_obs_reliable`), supplemented on sub-80 m sloughs below SWORD's connected cutoff by 19-transect sampling of 1:24,000 USGS `wmadata:nhdarea` water polygons (`W_{90}/W_{\text{poly}}$ ratio learned directly from matched SWORD reaches).
 2. **Savenije (`lakeflag == 3`) tidal width scaling + monotone `BASED v2` bathymetry**: Uses regional HUC-1802 Sacramento Valley `BASED` `qbf_lp3` 2-year flood scaling (`22` upland gauges, strictly excluding all Delta gauges; predicts $Q_{\text{bf,apex}} = 2,161\text{ m}^3/\text{s}$ at Freeport vs. $2,175\text{ m}^3/\text{s}$ observed Feb 2025 peak), Savenije estuarine hydraulic-geometry width scaling ($Q_{\text{bf}} \propto W_{90}^{1.18}$ triggered when SWORD `lakeflag == 3`), Pool-Adjacent-Violators monotone projection ($\partial \bar{d}_{\text{bf}}/\partial W_{90} \ge 0$) on `BASED v2` depths, and longitudinal SWORD `wse_obs_p90` bed anchoring ($\eta_{\text{bed}} = \eta_{\text{SWORD,bf}} - d_{\text{bf,trap}}$).
-3. **`rivercircuits` head-resistance regularization + Metal ensemble**: Smooths quantile-matched SWOT + BASED $\log \kappa$ across the graph (`median n = 0.0256`), solves `net.warm_start()` across the `nullity = 4` multi-outlet looped graph (`1.2 s`), and dispatches the exact same 4 prior resistance multipliers (`0.85×, 1.00×, 1.25×, 1.55×`, baseline `1.25×`) on Apple Silicon Metal (`380` cells × `176,776` second-order MUSCL-SSPRK2 steps in `12.1 s` on M3 Max, relative mass conservation error $7.2 \times 10^{-22}$).
+3. **Dead-end tidal shunt sloughs + compound SWOT intertidal bench storage**: Retains `16` open-water (`ArtificialPath`) tree-rooted dead-end tidal shunt sloughs (`45.7 km`: Prospect Slough / Yolo Toe Drain, Shag Slough / Liberty Island, and Lower Elk Slough, terminated by `4` reflecting `"wall"` ports without perturbing steady `rivercircuits` equilibrium) and routes SWOT-observed intertidal width expansion beyond the `3.5H:1V` riprap levee slope ($\max(0, z_{\text{SWOT}} - z_{\text{levee}})$ above $0.60 \, d_{\text{bf}}$) into off-channel continuity dead storage (`storage_depth`, `storage_slope`).
+4. **`rivercircuits` head-resistance regularization + Metal ensemble**: Smooths quantile-matched SWOT + BASED $\log \kappa$ across the graph (`median n = 0.0256`), solves `net.warm_start()` across the multi-outlet looped + dead-end shunt graph (`1.8 s`), and dispatches the exact same 4 prior resistance multipliers (`0.85×, 1.00×, 1.25×, 1.55×`, baseline `1.25×`) on Apple Silicon Metal (`520` cells × `272,702` second-order MUSCL-SSPRK2 steps in `20.7 s` on M3 Max, relative mass conservation error $6.0 \times 10^{-22}$).
 
 ## Reproduce
 
@@ -40,10 +41,10 @@ uv run python -m hydro inspect bench-results/sacramento_delta/bundle --duration 
 
 | Branch | USGS 15-min Observed | Steady `rivercircuits` Prior | Unsteady `hydro` (`0.85×`–`1.55×` range) |
 | --- | ---: | ---: | ---: |
-| Sutter Slough (`USGS-11447830`) | 21.8% | 32.3% | 29.4%–30.6% (`30.2%` at `1.25×`) |
-| Steamboat Slough (`USGS-11447850`) | 21.8% | 29.8% | 27.8%–28.7% (`28.5%` at `1.25×`) |
-| Georgiana Slough (`USGS-11447903`) | 17.4% | 8.5% | 12.2%–14.5% (`12.8%` at `1.25×`) |
-| Lower Sacramento (`USGS-11447905`) | 39.0% | 29.4% | 28.3%–28.5% (`28.5%` at `1.25×`) |
+| Sutter Slough (`USGS-11447830`) | 21.8% | 32.3% | 29.6%–30.7% (`30.4%` at `1.25×`) |
+| Steamboat Slough (`USGS-11447850`) | 21.8% | 29.8% | 27.7%–28.7% (`28.5%` at `1.25×`) |
+| Georgiana Slough (`USGS-11447903`) | 17.4% | 8.5% | 12.2%–14.6% (`12.9%` at `1.25×`) |
+| Lower Sacramento (`USGS-11447905`) | 39.0% | 29.4% | 28.1%–28.4% (`28.3%` at `1.25×`) |
 
 Uniform corridor roughness scaling (`0.85×` to `1.55×`) shifts interior stage by `> 0.7 m` (`Stage NSE: 0.29 -> 0.99`) while changing four-branch flow fractions by `< 1.2` percentage points — directly confirming `rivercircuits` §8 ($q_i / q_j = R_j / R_i$) in full unsteady tidal Saint-Venant flow. The `~7–10` percentage-point preference of the zero-ADCP prior toward the shorter `Sutter`/`Steamboat` chutes reflects USACE navigation dredging along the longer `Sacramento` mainstem and engineered entrance sills at the chute off-takes that are invisible to surface water masks.
 
@@ -51,9 +52,9 @@ Uniform corridor roughness scaling (`0.85×` to `1.55×`) shifts interior stage 
 
 | Station | Role | Discharge NSE | Discharge KGE | Min $Q$ obs / sim ($\text{m}^3/\text{s}$) | NAVD88 Stage NSE (`1.25×` / `1.55×`) | Stage Wave RMSE (m, `1.25×` / `1.55×`) | NAVD88 bias (m, `1.25×` / `1.55×`) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Sutter Slough (`USGS-11447830`) | Blind 1st split | 0.084 (`0.227` at `0.85×`) | 0.378 | +76.5 / +67.0 | 0.898 (`0.988`) | 0.18 (`0.10`) | -0.31 (`+0.07`) |
-| Steamboat Slough (`USGS-11447850`) | Blind 2nd split | 0.464 (`0.488` at `0.85×`) | 0.535 | -4.6 / +35.6 (`-22.8` at `0.85×`) | 0.919 (`0.976`) | 0.21 (`0.07`) | -0.15 (`+0.12`) |
-| Sacramento ab DCC (`USGS-11447890`) | Blind mainstem | 0.698 (`0.761` at `0.85×`) | 0.678 | +98.5 / +97.0 | 0.800 (`0.979`) | 0.27 (`0.12`) | -0.29 (`-0.05`) |
-| Georgiana Slough (`USGS-11447903`) | Blind south split | 0.563 (`0.658` at `0.85×`) | 0.646 | +56.1 / -85.6 | 0.777 (`0.965`) | 0.27 (`0.14`) | -0.27 (`-0.06`) |
-| Sacramento bl Georgiana (`USGS-11447905`) | Blind lower mainstem | 0.691 | 0.700 | **-45.0 / -72.9** (`-38.8` at `1.55×`) | 0.777 (`0.964`) | 0.27 (`0.14`) | -0.26 (`-0.06`) |
-| Sacramento at Rio Vista (`USGS-11455420`) | Stage outlet (tidal prism Q check) | 0.747 (`0.899` at `0.85×`) | 0.491 (`0.693`) | **-3,285 / -1,657** | — (forced) | — | — |
+| Sutter Slough (`USGS-11447830`) | Blind 1st split | 0.064 (`0.199` at `0.85×`) | 0.372 | +76.5 / +68.0 | 0.896 (`0.991`) | 0.18 (`0.08`) | -0.31 (`+0.07`) |
+| Steamboat Slough (`USGS-11447850`) | Blind 2nd split | 0.465 | 0.531 | -4.6 / +4.9 (`-32.0` at `1.00×`) | 0.918 (`0.979`) | 0.21 (`0.06`) | -0.16 (`+0.12`) |
+| Sacramento ab DCC (`USGS-11447890`) | Blind mainstem | 0.691 (`0.753` at `0.85×`) | 0.676 | +98.5 / +85.1 | 0.799 (`0.979`) | 0.27 (`0.12`) | -0.29 (`-0.05`) |
+| Georgiana Slough (`USGS-11447903`) | Blind south split | **0.573** (`0.699` at `0.85×`) | 0.626 | +56.1 / -85.6 | 0.777 (`0.965`) | 0.27 (`0.13`) | -0.27 (`-0.06`) |
+| Sacramento bl Georgiana (`USGS-11447905`) | Blind lower mainstem | 0.684 | 0.698 | **-45.0 / -74.6** (`-39.2` at `1.55×`) | 0.777 (`0.963`) | 0.27 (`0.14`) | -0.26 (`-0.06`) |
+| Sacramento at Rio Vista (`USGS-11455420`) | Stage outlet (tidal prism Q check) | **0.767** (`0.911` at `0.85×`) | 0.510 (`0.713`) | **-3,285 / -1,822** (`-2,313` at `0.85×`) | — (forced) | — | — |

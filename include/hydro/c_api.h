@@ -14,6 +14,8 @@ typedef struct HydroCell {
     double dx;
     double manning;
     double cfl_dx;
+    double storage_depth;
+    double storage_slope;
 } HydroCell;
 
 typedef struct HydroState {

@@ -1,9 +1,10 @@
 """Zero-ADCP SWORD v17c + rivercircuits + BASED prior benchmark on the Northern Sacramento Delta.
 
 Tests unsteady 1D Saint-Venant flow partitioning, tidal backwater propagation, and
-semidiurnal flow reversals across a 48-COMID (127.6 km) multi-loop, multi-outlet
-distributary delta network (January 28 - February 13, 2025 UTC) with ZERO local
-USGS ADCP channel measurements:
+semidiurnal flow reversals across a 64-COMID (48 core distributary COMIDs + 16
+open-water dead-end tidal shunt slough COMIDs, 173.3 km total) multi-loop,
+multi-outlet distributary delta network (January 28 - February 13, 2025 UTC)
+with ZERO local USGS ADCP channel measurements:
 
   1. Remote-sensing channel widths from SWORD v17c co-quantile geometry
      (`width_obs_p10..p90`, `wse_obs_p10..p90`, `slope_obs_adj`) supplemented on
@@ -278,8 +279,10 @@ def _load_series_15min(cache_dir: Path, site_id: str, pcode: str, grid: pd.Datet
     for fp in files:
         for f in json.loads(fp.read_text(encoding="utf-8"))["features"]:
             if f["properties"].get("value") is not None:
-                times.append(pd.Timestamp(f["properties"]["time"]).tz_convert("UTC"))
-                vals.append(float(f["properties"]["value"]))
+                ts_val = pd.Timestamp(f["properties"]["time"]).tz_convert("UTC")
+                if isinstance(ts_val, pd.Timestamp):
+                    times.append(ts_val)
+                    vals.append(float(f["properties"]["value"]))
     df = pd.DataFrame({"timestamp": times, "value": vals}).drop_duplicates("timestamp").sort_values("timestamp")
     s0 = df.set_index("timestamp")["value"]
     aligned = s0.reindex(s0.index.union(grid)).interpolate("time").bfill().ffill().reindex(grid)
@@ -422,6 +425,79 @@ def compute_metrics(obs: np.ndarray, sim: np.ndarray) -> dict[str, float]:
     }
 
 
+def _extract_dead_end_shunt_components(
+    candidate_edges: list[tuple[int, int, int, float]],
+    core_nodes: set[int],
+    boundary_nodes: set[int],
+    *,
+    min_leaf_m: float = 800.0,
+    min_component_m: float = 2000.0,
+) -> list[tuple[int, list[int]]]:
+    """Extract tree-rooted dead-end shunt sloughs touching strictly one interior core node.
+
+    Components touching >= 2 core nodes (unmodeled weir bypass loops) or external boundary
+    ports are excluded, and short degree-1 leaf stubs (< min_leaf_m) are iteratively pruned
+    so junction-bounded stubs cannot restrict the global explicit CFL step.
+    """
+    edge_by_cid: dict[int, tuple[int, int, float]] = {}
+    undir_adj: dict[int, list[int]] = defaultdict(list)
+    for cid, u, v, length_m in candidate_edges:
+        edge_by_cid[cid] = (u, v, length_m)
+        undir_adj[u].append(cid)
+        undir_adj[v].append(cid)
+
+    seen: set[int] = set()
+    retained: list[tuple[int, list[int]]] = []
+    for start_cid in sorted(edge_by_cid):
+        if start_cid in seen:
+            continue
+        comp_cids: set[int] = {start_cid}
+        seen.add(start_cid)
+        touched_core: set[int] = set()
+        touched_boundary: set[int] = set()
+        queue: deque[int] = deque([start_cid])
+        while queue:
+            cur = queue.popleft()
+            cu, cv, _ = edge_by_cid[cur]
+            for node in (cu, cv):
+                if node in boundary_nodes:
+                    touched_boundary.add(node)
+                elif node in core_nodes:
+                    touched_core.add(node)
+                else:
+                    for nxt_cid in undir_adj.get(node, ()):
+                        if nxt_cid not in comp_cids:
+                            comp_cids.add(nxt_cid)
+                            seen.add(nxt_cid)
+                            queue.append(nxt_cid)
+
+        if len(touched_core) != 1 or touched_boundary:
+            continue
+        root_node = next(iter(touched_core))
+
+        active = set(comp_cids)
+        changed = True
+        while changed:
+            changed = False
+            deg: dict[int, int] = defaultdict(int)
+            for cid in active:
+                cu, cv, _ = edge_by_cid[cid]
+                deg[cu] += 1
+                deg[cv] += 1
+            for cid in list(active):
+                cu, cv, length_m = edge_by_cid[cid]
+                is_leaf = (cu != root_node and deg[cu] == 1) or (cv != root_node and deg[cv] == 1)
+                if is_leaf and length_m < min_leaf_m:
+                    active.remove(cid)
+                    changed = True
+
+        total_m = sum(edge_by_cid[cid][2] for cid in active)
+        if active and total_m >= min_component_m:
+            retained.append((root_node, sorted(active)))
+
+    return retained
+
+
 def build_sacramento_delta_case(
     cache_dir: Path,
 ) -> tuple[
@@ -482,6 +558,7 @@ def build_sacramento_delta_case(
         by_cid[cid] = {
             "comid": cid,
             "gnis_name": str(p.get("gnis_name") or ("Sutter Slough" if cid in FLIP_SUTTER_INTAKE_COMIDS else "")),
+            "ftype": str(p.get("ftype") or ""),
             "u": u,
             "v": v,
             "totdasqkm": max(float(p.get("totdasqkm") or 1.0), 1.0),
@@ -643,6 +720,7 @@ def build_sacramento_delta_case(
     poly_to_w90 = float(np.median(w90_to_poly_ratios)) if w90_to_poly_ratios else 1.20
 
     w10_arr = np.zeros(n_reaches, dtype=np.float64)
+    w10_sw_raw = np.zeros(n_reaches, dtype=np.float64)
     w90_arr = np.zeros(n_reaches, dtype=np.float64)
     dh_arr = np.zeros(n_reaches, dtype=np.float64)
     sw_wse_p90 = np.full(n_reaches, np.nan, dtype=np.float64)
@@ -656,6 +734,7 @@ def build_sacramento_delta_case(
         if matched_row is not None:
             matched_sword_count += 1
             w90_arr[i] = float(matched_row["width_obs_p90"])
+            w10_sw_raw[i] = max(float(matched_row["width_obs_p10"]), 0.50 * poly_w[i])
             # Guard narrow tree-lined reaches against KaRIn low-flow dark-water layover drop-outs
             w10_arr[i] = max(float(matched_row["width_obs_p10"]), 0.75 * min(float(matched_row["width"]), poly_w[i]))
             dh_arr[i] = float(np.clip(float(matched_row["wse_obs_p90"] - matched_row["wse_obs_p10"]), 0.80, 4.0))
@@ -667,11 +746,19 @@ def build_sacramento_delta_case(
         else:
             # USGS 1:24k NHDPlus polygons represent MLLW low-water shoreline (`W_10`)
             w10_arr[i] = poly_w[i]
+            w10_sw_raw[i] = poly_w[i]
             w90_arr[i] = poly_to_w90 * poly_w[i]
             dh_arr[i] = 1.80
 
-    # Engineered riprap levee side-slopes across Delta channels (`1.5H:1V` to `3.5H:1V`)
+    # Engineered riprap levee side-slopes across Delta channels (`1.5H:1V` to `3.5H:1V`);
+    # any SWOT-observed intertidal width expansion beyond `z_arr` enters compound dead storage (`z_swot_excess`)
     z_arr = np.clip(0.5 * (w90_arr - w10_arr) / dh_arr, 1.5, 3.5)
+    z_swot_raw = np.where(
+        [m is not None for m in matched_rows],
+        0.5 * np.maximum(0.0, w90_arr - w10_sw_raw) / dh_arr,
+        z_arr,
+    )
+    core_storage_slope = np.clip(z_swot_raw - z_arr, 0.0, 20.0)
 
     # 3. Regional Sacramento Valley BASED Q_bf(A_d) fit (strictly outside the Delta!)
     df_qbf = pd.read_parquet(cache_dir / "based_qbf_sacramento.parquet")
@@ -792,7 +879,7 @@ def build_sacramento_delta_case(
     up_bed = np.array([eta_sword_bf[n_idx_map[int(u)]] for u in u_arr], dtype=np.float64) - d_bf_trap
     dn_bed = np.array([eta_sword_bf[n_idx_map[int(v)]] for v in v_arr], dtype=np.float64) - d_bf_trap
 
-    reaches_gdf = gpd.GeoDataFrame(
+    core_gdf = gpd.GeoDataFrame(
         {
             "reach": [f"comid_{int(c)}" for c in cids_arr],
             "comid": cids_arr,
@@ -805,14 +892,105 @@ def build_sacramento_delta_case(
             "w90_m": w90_arr,
             "side_slope": z_arr,
             "manning": kappa_prior,
+            "storage_depth": 0.60 * d_bf_trap,
+            "storage_slope": core_storage_slope,
             "q_bf_m3s": q_bf_edge,
             "d_bf_m": d_bf_trap,
             "resistance_head_s_m2": r_eta_edge,
+            "cells": np.maximum(1, np.ceil(len_arr / 350.0).astype(int)),
+            "is_shunt": np.zeros(n_reaches, dtype=bool),
             "geometry": gdf_nhd.geometry,
         },
         crs="EPSG:32610",
     )
-    reaches_gdf["cells"] = np.maximum(1, np.ceil(len_arr / 350.0).astype(int))
+
+    # 5. Attach open-water (`ArtificialPath`) dead-end tidal shunt sloughs (Prospect Slough,
+    # Shag Slough / Liberty Island, Lower Elk Slough) without perturbing 48-COMID steady priors
+    boundary_nodes = {10045726, 10045671, 10045700, 10004167}
+    core_cids_set = set(int(c) for c in core_cids)
+    shunt_cands_4269 = [
+        by_cid[cid] for cid in sorted(by_cid) if cid not in core_cids_set and by_cid[cid]["ftype"] == "ArtificialPath"
+    ]
+    shunt_rows: list[dict[str, Any]] = []
+    if shunt_cands_4269:
+        gdf_shunt_all = gpd.GeoDataFrame(shunt_cands_4269, crs="EPSG:4269").to_crs("EPSG:32610")
+        shunt_geom_map = {int(r["comid"]): r.geometry for _, r in gdf_shunt_all.iterrows()}
+        cand_tuples = [
+            (int(r["comid"]), int(r["u"]), int(r["v"]), float(r.geometry.length)) for _, r in gdf_shunt_all.iterrows()
+        ]
+        shunt_water_poly = unary_union(
+            gdf_area[
+                gdf_area["ftype"].isin(["StreamRiver", "CanalDitch"]) & (gdf_area["areasqkm"] >= 0.05)
+            ].geometry.tolist()
+        )
+        kappa_shunt = float(np.median(kappa_prior))
+        shunt_comps = _extract_dead_end_shunt_components(cand_tuples, core_nodes_set, boundary_nodes)
+        for root_node, comp_cids in shunt_comps:
+            pw_comp = np.array(
+                [_sample_water_polygon_width(shunt_geom_map[c], shunt_water_poly) for c in comp_cids],
+                dtype=np.float64,
+            )
+            valid_pw = pw_comp[np.isfinite(pw_comp) & (pw_comp >= 20.0)]
+            if len(valid_pw) == 0:
+                continue
+            med_pw = float(np.median(valid_pw))
+            pw_comp = np.where(np.isfinite(pw_comp) & (pw_comp >= 20.0), pw_comp, med_pw)
+            eta_root = float(eta_sword_bf[n_idx_map[root_node]])
+            for cid_s, pw_s in zip(comp_cids, pw_comp):
+                info_s = by_cid[cid_s]
+                geom_s = shunt_geom_map[cid_s]
+                len_s = float(geom_s.length)
+                d_s = float(np.clip(2.2 + 0.022 * float(pw_s), 3.5, 5.5))
+                w0_s = 0.78 * float(pw_s)
+                w90_s = 1.18 * float(pw_s)
+                a_s = d_s * (w0_s + 2.5 * d_s)
+                p_s = w0_s + 2.0 * d_s * np.sqrt(1.0 + 2.5**2)
+                g_s = a_s * ((a_s / p_s) ** (2.0 / 3.0))
+                r_eta_s = (kappa_shunt**2) * 35.0 * max(len_s, 25.0) / max(g_s**2, 1.0)
+                shunt_rows.append(
+                    {
+                        "reach": f"comid_{cid_s}",
+                        "comid": cid_s,
+                        "gnis_name": str(info_s["gnis_name"]).strip() or "Tidal shunt slough",
+                        "from_node": int(info_s["u"]),
+                        "to_node": int(info_s["v"]),
+                        "up_bed": eta_root - d_s,
+                        "dn_bed": eta_root - d_s,
+                        "width": w0_s,
+                        "w90_m": w90_s,
+                        "side_slope": 2.5,
+                        "manning": kappa_shunt,
+                        "storage_depth": 0.60 * d_s,
+                        "storage_slope": 12.0,
+                        "q_bf_m3s": 0.0,
+                        "d_bf_m": d_s,
+                        "resistance_head_s_m2": r_eta_s,
+                        "cells": max(1, int(np.ceil(len_s / 350.0))),
+                        "is_shunt": True,
+                        "geometry": geom_s,
+                    }
+                )
+
+    if shunt_rows:
+        reaches_gdf = gpd.GeoDataFrame(
+            pd.concat([core_gdf, gpd.GeoDataFrame(shunt_rows, crs="EPSG:32610")], ignore_index=True),
+            crs="EPSG:32610",
+        )
+    else:
+        reaches_gdf = core_gdf
+
+    # Reflecting wall boundaries on degree-1 blind shunt tips
+    node_endpoints: dict[int, list[tuple[str, str]]] = defaultdict(list)
+    for _, r in reaches_gdf.iterrows():
+        node_endpoints[int(r["from_node"])].append((str(r["reach"]), "left"))
+        node_endpoints[int(r["to_node"])].append((str(r["reach"]), "right"))
+    wall_rows = [
+        {"reach": r_name, "end": side, "kind": "wall"}
+        for node_id, eps in node_endpoints.items()
+        if len(eps) == 1 and node_id not in boundary_nodes
+        for r_name, side in eps
+    ]
+    wall_df = pd.DataFrame(wall_rows) if wall_rows else None
 
     # Build 15-minute boundary_series DataFrame (strictly external boundaries only!)
     b_rows: list[dict[str, Any]] = []
@@ -835,6 +1013,7 @@ def build_sacramento_delta_case(
     net = hydro.Network.from_hydrography(
         reaches_gdf,
         min_reach_length_m=200.0,
+        boundaries=wall_df,
         boundary_series=boundary_series_df,
         gauges=eval_gauges_gdf,
         max_snap_distance_m=250.0,
@@ -865,7 +1044,10 @@ def build_sacramento_delta_case(
     serial_link_count = tables["links"].num_rows if "links" in tables else 0
 
     prior_meta: dict[str, Any] = {
-        "raw_comids": n_reaches,
+        "raw_comids": len(reaches_gdf),
+        "core_comids": n_reaches,
+        "shunt_comids": len(shunt_rows),
+        "wall_boundaries": len(wall_rows),
         "coalesced_reaches": coalesced_reach_count,
         "serial_links": serial_link_count,
         "sword_matched_comids": matched_sword_count,
@@ -929,28 +1111,48 @@ def render_distributary_figure(
 
     # Panel a (rows 0..1, col 0): Network map colored by regularized specific head resistance log10(R_eta / L)
     ax_map = fig.add_subplot(gs[0:2, 0])
+    is_shunt_arr = (
+        reaches_gdf["is_shunt"].to_numpy(dtype=bool)
+        if "is_shunt" in reaches_gdf.columns
+        else np.zeros(len(reaches_gdf), dtype=bool)
+    )
     r_per_km = reaches_gdf["resistance_head_s_m2"].to_numpy() / (reaches_gdf.geometry.length.to_numpy() / 1000.0)
     log_r = np.log10(np.maximum(r_per_km, 1e-6))
-    vmin, vmax = float(np.percentile(log_r, 5)), float(np.percentile(log_r, 95))
+    core_log_r = log_r[~is_shunt_arr] if np.any(~is_shunt_arr) else log_r
+    vmin, vmax = float(np.percentile(core_log_r, 5)), float(np.percentile(core_log_r, 95))
     base_cmap = plt.get_cmap("YlGnBu_r")
     cmap = LinearSegmentedColormap.from_list("sac_r", base_cmap(np.linspace(0.05, 0.78, 256)))
     norm = plt.Normalize(vmin=vmin, vmax=vmax)
 
     w90 = reaches_gdf["w90_m"].to_numpy()
     lw = np.clip(1.2 + 2.3 * (np.log10(np.maximum(w90, 35.0)) - 1.54) / 1.1, 1.2, 3.6)
-    for geom, width_pt, lr_val in zip(reaches_gdf.geometry, lw, log_r):
+    shunt_labeled = False
+    for geom, width_pt, lr_val, shunt_flag in zip(reaches_gdf.geometry, lw, log_r, is_shunt_arr):
         parts = list(geom.geoms) if isinstance(geom, MultiLineString) else [geom]
         for part in parts:
             if isinstance(part, LineString):
                 xs, ys = part.xy
-                ax_map.plot(
-                    np.asarray(xs) / 1000.0,
-                    np.asarray(ys) / 1000.0,
-                    color=cmap(norm(float(lr_val))),
-                    linewidth=float(width_pt),
-                    solid_capstyle="round",
-                    zorder=2,
-                )
+                if shunt_flag:
+                    ax_map.plot(
+                        np.asarray(xs) / 1000.0,
+                        np.asarray(ys) / 1000.0,
+                        color="#6c8599",
+                        linewidth=1.25,
+                        linestyle=(0, (3.2, 1.8)),
+                        alpha=0.85,
+                        label="Dead-end tidal shunts" if not shunt_labeled else None,
+                        zorder=1,
+                    )
+                    shunt_labeled = True
+                else:
+                    ax_map.plot(
+                        np.asarray(xs) / 1000.0,
+                        np.asarray(ys) / 1000.0,
+                        color=cmap(norm(float(lr_val))),
+                        linewidth=float(width_pt),
+                        solid_capstyle="round",
+                        zorder=2,
+                    )
 
     hold_pts = gauge_pts_gdf[gauge_pts_gdf["role"] == "holdout"]
     ax_map.scatter(
@@ -968,7 +1170,7 @@ def render_distributary_figure(
     # Plot the 4 external boundary ports at their exact network port endpoints
     cid_geom = {int(r["comid"]): r.geometry for _, r in reaches_gdf.iterrows()}
     port_specs = [
-        ("Freeport (Q in)", Point(cid_geom[15048349].coords[0]), -1.2, 0.5, "right"),
+        ("Freeport (Q in)", Point(cid_geom[15048349].coords[0]), 1.2, 0.3, "left"),
         ("Liberty Isl. (tide)", Point(cid_geom[15048187].coords[0]), -1.2, 0.7, "right"),
         ("Rio Vista (tide)", Point(cid_geom[15048247].coords[-1]), -1.1, -1.1, "right"),
         ("Mokelumne tide", Point(cid_geom[15059791].coords[-1]), 1.2, -0.3, "left"),
@@ -998,7 +1200,7 @@ def render_distributary_figure(
         )
 
     hold_labels = {
-        "USGS-11447830": ("Sutter Sl.", -1.3, 0.5, "right"),
+        "USGS-11447830": ("Sutter Sl.", 1.3, 0.4, "left"),
         "USGS-11447850": ("Steamboat Sl.", -1.3, -0.4, "right"),
         "USGS-11447890": ("Sac ab DCC", 1.2, 0.6, "left"),
         "USGS-11447903": ("Georgiana Sl.", 1.2, -0.7, "left"),
@@ -1027,11 +1229,11 @@ def render_distributary_figure(
     ax_map.set_aspect("equal")
     xmin_m, xmax_m = ax_map.get_xlim()
     ymin_m, ymax_m = ax_map.get_ylim()
-    ax_map.set_xlim(xmin_m - 10.5, xmax_m + 10.5)
-    ax_map.set_ylim(ymin_m - 3.0, ymax_m + 3.5)
-    ax_map.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#d0d7de", fontsize=6.8)
+    ax_map.set_xlim(xmin_m - 14.5, xmax_m + 12.5)
+    ax_map.set_ylim(ymin_m - 3.0, ymax_m + 5.5)
+    ax_map.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#d0d7de", fontsize=6.6)
 
-    sb_x0 = xmin_m - 8.5
+    sb_x0 = xmin_m - 12.5
     sb_y0 = ymin_m - 1.0
     ax_map.plot([sb_x0, sb_x0 + 5.0], [sb_y0, sb_y0], color="#1f2428", lw=2.0, zorder=8)
     ax_map.text(sb_x0 + 2.5, sb_y0 + 0.8, "5 km", ha="center", va="bottom", fontsize=7.2, color="#1f2428")
@@ -1099,13 +1301,15 @@ def render_distributary_figure(
         (2, 2, "h", "USGS-11447905", "Sacramento R bl Georgiana (NAVD88 WSE)", "stage"),
     ]
 
+    grid_ns = pd.DatetimeIndex(pd.to_datetime(grid, utc=True)).as_unit("ns")
     legend_handles = []
     legend_labels = []
     for r_i, c_i, let, sid, title_short, kind in right_panels:
         ax = fig.add_subplot(gs[r_i, c_i])
-        sub = df_ens[df_ens["gauge"] == sid]
+        sub = df_ens[df_ens["gauge"] == sid].copy()
+        sub["timestamp"] = pd.to_datetime(sub["timestamp"], utc=True).dt.as_unit("ns")
         val_col = "discharge_m3_s" if kind == "discharge" else "stage_m"
-        piv = sub.pivot(index="timestamp", columns="run_id", values=val_col).reindex(grid)
+        piv = sub.pivot(index="timestamp", columns="run_id", values=val_col).reindex(grid_ns)
         v_min = piv.min(axis=1).to_numpy()
         v_max = piv.max(axis=1).to_numpy()
         v_base = piv[baseline_run].to_numpy()
@@ -1155,8 +1359,8 @@ def render_distributary_figure(
             legend_handles = [p_obs, p_sim, p_band]
             legend_labels = [
                 "USGS 15-min observed (withheld)",
-                r"Zero-ADCP SWORD + rivercircuits + BASED prior ($1.25\times\,R_\eta$)",
-                r"Prior resistance spread ($0.85\text{–}1.55\times\,R_\eta$)",
+                r"Zero-ADCP SWORD + rivercircuits + BASED prior ($1.25\times\,\kappa$)",
+                r"Prior resistance spread ($0.85\text{–}1.55\times\,\kappa$)",
             ]
 
     fig.legend(
@@ -1320,6 +1524,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--backend", choices=("auto", "cpu", "metal"), default="auto")
     parser.add_argument("--plot", type=Path, default=None, help="Optional custom output PNG path")
+    parser.add_argument("--plot-only", action="store_true", help="Re-render figure from saved parquet and summary")
     args = parser.parse_args(argv)
 
     cache_dir = args.out_dir / "_cache"
@@ -1328,7 +1533,26 @@ def main(argv: list[str] | None = None) -> int:
     if args.stage_priors:
         stage_sword_and_based_priors(cache_dir, args.sword_db, args.based_dir)
 
-    summary = run_sacramento_benchmark(cache_dir, args.out_dir, backend=args.backend, plot_path=args.plot)
+    if args.plot_only:
+        _, reaches_gdf, gauge_pts_gdf, grid, obs_q, obs_wse, prior_meta = build_sacramento_delta_case(cache_dir)
+        summary = json.loads((args.out_dir / "summary.json").read_text(encoding="utf-8"))
+        df_ens = pd.read_parquet(args.out_dir / "hydrographs.parquet")
+        fig_out = args.plot or (args.out_dir / "sacramento_delta_validation.png")
+        baseline_run = str(summary["baseline_run"])
+        render_distributary_figure(
+            reaches_gdf=reaches_gdf,
+            gauge_pts_gdf=gauge_pts_gdf,
+            df_ens=df_ens,
+            grid=grid,
+            obs_q=obs_q,
+            obs_wse=obs_wse,
+            metrics_base=summary["ensemble_metrics"][baseline_run],
+            prior_meta=prior_meta,
+            baseline_run=baseline_run,
+            figure_path=fig_out,
+        )
+    else:
+        summary = run_sacramento_benchmark(cache_dir, args.out_dir, backend=args.backend, plot_path=args.plot)
     print(
         json.dumps(
             {

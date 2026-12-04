@@ -673,6 +673,16 @@ def network_from_hydrography(
         if "manning" in cols
         else np.full(n_reaches, default_n_f, dtype=np.float64)
     )
+    storage_depths = (
+        _as_float64_array(cols["storage_depth"], "storage_depth", "reaches")
+        if "storage_depth" in cols
+        else np.zeros(n_reaches, dtype=np.float64)
+    )
+    storage_slopes = (
+        _as_float64_array(cols["storage_slope"], "storage_slope", "reaches")
+        if "storage_slope" in cols
+        else np.zeros(n_reaches, dtype=np.float64)
+    )
     init_qs = (
         _as_float64_array(cols["initial_discharge"], "initial_discharge", "reaches")
         if "initial_discharge" in cols
@@ -805,6 +815,8 @@ def network_from_hydrography(
             m_widths = np.empty(len(groups), dtype=np.float64)
             m_sides = np.empty(len(groups), dtype=np.float64)
             m_mannings = np.empty(len(groups), dtype=np.float64)
+            m_storage_depths = np.empty(len(groups), dtype=np.float64)
+            m_storage_slopes = np.empty(len(groups), dtype=np.float64)
             m_init_qs = np.empty(len(groups), dtype=np.float64)
             m_up_beds = np.empty(len(groups), dtype=np.float64) if up_beds is not None else None
             m_dn_beds = np.empty(len(groups), dtype=np.float64) if dn_beds is not None else None
@@ -839,6 +851,8 @@ def network_from_hydrography(
                 m_widths[g_i] = float(np.sum(w_frac * widths[idx_arr]))
                 m_sides[g_i] = float(np.sum(w_frac * side_slopes[idx_arr]))
                 m_mannings[g_i] = float(np.sum(w_frac * mannings[idx_arr]))
+                m_storage_depths[g_i] = float(np.sum(w_frac * storage_depths[idx_arr]))
+                m_storage_slopes[g_i] = float(np.sum(w_frac * storage_slopes[idx_arr]))
                 m_init_qs[g_i] = float(np.sum(w_frac * init_qs[idx_arr]))
 
                 if m_up_beds is not None and m_dn_beds is not None:
@@ -862,6 +876,8 @@ def network_from_hydrography(
             widths = m_widths
             side_slopes = m_sides
             mannings = m_mannings
+            storage_depths = m_storage_depths
+            storage_slopes = m_storage_slopes
             init_qs = m_init_qs
             up_beds = m_up_beds
             dn_beds = m_dn_beds
@@ -904,6 +920,8 @@ def network_from_hydrography(
             width=float(widths[i]),
             side_slope=float(side_slopes[i]),
             manning=float(mannings[i]),
+            storage_depth=float(storage_depths[i]),
+            storage_slope=float(storage_slopes[i]),
             initial_stage=stg_arr,
             initial_discharge=float(init_qs[i]) if (stg_arr > bed_arr).all() else 0.0,
             cells=n_c,

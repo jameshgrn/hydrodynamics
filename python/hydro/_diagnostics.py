@@ -15,6 +15,8 @@ from ._core import (
     RIGHT_END,
     STAGE_BOUNDARY,
     WALL_BOUNDARY,
+    conveyance_area_from_depth,
+    depth_from_total_area,
 )
 from ._hydraulics import _evaluate_forcing_at
 from ._time import coerce_duration_seconds
@@ -150,17 +152,20 @@ def inspect_network(network: Network, *, duration: Any = None) -> tuple[Diagnost
     bed = cells["bed"]
     width = cells["width"]
     side_slope = cells["side_slope"]
+    storage_depth = cells["storage_depth"]
+    storage_slope = cells["storage_slope"]
     dx = cells["dx"]
     area = initial["area"]
     discharge = initial["discharge"]
 
-    depth = 2.0 * area / (width + np.sqrt(width * width + 4.0 * side_slope * area))
+    depth = depth_from_total_area(area, width, side_slope, storage_depth, storage_slope)
     stage = bed + depth
     wet = depth > DRY_DEPTH
+    a_conv = conveyance_area_from_depth(depth, width, side_slope)
     top_width = width + 2.0 * side_slope * depth
-    celerity = np.sqrt(GRAVITY * np.divide(area, top_width, out=np.zeros_like(area), where=top_width > 0.0))
-    velocity = np.divide(discharge, area, out=np.zeros_like(area), where=wet & (area > 0.0))
-    froude = np.divide(np.abs(velocity), celerity, out=np.zeros_like(area), where=wet & (celerity > 0.0))
+    celerity = np.sqrt(GRAVITY * np.divide(a_conv, top_width, out=np.zeros_like(a_conv), where=top_width > 0.0))
+    velocity = np.divide(discharge, a_conv, out=np.zeros_like(a_conv), where=wet & (a_conv > 0.0))
+    froude = np.divide(np.abs(velocity), celerity, out=np.zeros_like(a_conv), where=wet & (celerity > 0.0))
 
     port_meta: dict[int, tuple[str, str, float]] = {}
     for reach_name, info in network._reaches.items():

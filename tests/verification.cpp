@@ -17,7 +17,17 @@ void require(bool passed, std::string_view check) {
 }
 
 double stage(const Cell<double>& cell, const State<double>& state) {
-    // Independent stable inversion of the trapezoidal cross-section formula.
+    // Independent stable inversion of the piecewise trapezoidal cross-section formula.
+    if (cell.storage_slope > 0.0) {
+        const double a_thresh = cell.storage_depth * (cell.width + cell.side_slope * cell.storage_depth);
+        if (state.area > a_thresh) {
+            const double da = state.area - a_thresh;
+            const double b_thresh = cell.width + 2.0 * cell.side_slope * cell.storage_depth;
+            const double z_tot = cell.side_slope + cell.storage_slope;
+            return cell.bed + cell.storage_depth +
+                   2.0 * da / (b_thresh + std::sqrt(b_thresh * b_thresh + 4.0 * z_tot * da));
+        }
+    }
     return cell.bed + 2.0 * state.area
         / (cell.width + std::sqrt(cell.width * cell.width + 4.0 * cell.side_slope * state.area));
 }
@@ -430,6 +440,14 @@ void check_validation_and_port_errors(const std::filesystem::path& metallib, boo
     bad_src_series.boundary_samples = {{0.0, 1.0}, {30.0, 2.0}};
     bad_src_series.sources = {{0, 0, 0.0, 0.0, 0.0, 0.0, 1.0, 0, 2}};
     expect_invalid_case(bad_src_series, "validate rejects lateral series not covering duration");
+
+    Case bad_storage_depth = closed_reach(4, 50.0);
+    bad_storage_depth.cells[1].storage_depth = -0.1;
+    expect_invalid_case(bad_storage_depth, "validate rejects negative storage_depth");
+
+    Case bad_storage_slope = closed_reach(4, 50.0);
+    bad_storage_slope.cells[2].storage_slope = -1.0;
+    expect_invalid_case(bad_storage_slope, "validate rejects negative storage_slope");
 }
 
 void check_lateral_sources(const std::filesystem::path& metallib, bool use_metal, Scheme scheme) {
@@ -688,12 +706,94 @@ void check_steady_manning(const std::filesystem::path& metallib, bool use_metal,
     }
 }
 
+void check_compound_storage(const std::filesystem::path& metallib, bool use_metal, Scheme scheme) {
+    Options lake_opts;
+    lake_opts.duration = 600.0;
+    lake_opts.sample_interval = 120.0;
+    lake_opts.cpu_threads = 1;
+
+    Case compound_lake = lake_at_rest();
+    for (Index i = 0; i < compound_lake.cells.size(); ++i) {
+        Cell<double>& cell = compound_lake.cells[i];
+        cell.storage_depth = 0.25 + 0.15 * std::sin(0.19 * i);
+        cell.storage_slope = (i % 3 == 0) ? 0.0 : (8.0 + 4.0 * std::cos(0.11 * i));
+        const double h = std::max(0.0, 1.9 - cell.bed);
+        const double over = std::max(0.0, h - cell.storage_depth);
+        compound_lake.initial[i].area =
+            h * (cell.width + cell.side_slope * h) + cell.storage_slope * over * over;
+    }
+    validate(compound_lake, lake_opts);
+    check_lake(compound_lake, solve_cpu(compound_lake, lake_opts, scheme), false);
+    if (use_metal) {
+        check_lake(compound_lake, solve_metal(compound_lake, lake_opts, metallib, scheme), true);
+    }
+
+    constexpr Index count = 40;
+    constexpr double dx = 100.0;
+    constexpr double width = 20.0;
+    constexpr double side_slope = 1.0;
+    constexpr double manning = 0.030;
+    constexpr double slope = 4e-4;
+    constexpr double base_depth = 1.5;
+    const double a0 = base_depth * (width + side_slope * base_depth);
+    const double perim0 = width + 2.0 * base_depth * std::hypot(1.0, side_slope);
+    const double q0 = a0 * std::pow(a0 / perim0, 2.0 / 3.0) * std::sqrt(slope) / manning;
+
+    auto make_flood_case = [&](double stor_slope) {
+        Case c;
+        c.cells.reserve(count);
+        c.initial.reserve(count);
+        c.links.reserve(count);
+        for (Index i = 0; i < count; ++i) {
+            const double bed = slope * (count - (static_cast<double>(i) + 0.5)) * dx;
+            c.cells.push_back({bed, width, side_slope, dx, manning, dx, 1.55, stor_slope});
+            c.initial.push_back({a0, q0});
+            c.links.push_back({i == 0 ? port_bit : i - 1,
+                               i + 1 == count ? port_bit | 1 : i + 1});
+        }
+        c.ports = {{0, left_end}, {count - 1, right_end}};
+        c.boundaries = {
+            {0, discharge_boundary, q0, 3.0 * q0, 60.0, 900.0},
+            {1, stage_boundary, base_depth + 0.5 * slope * dx, 0.0, 0.0, 0.0},
+        };
+        c.gauges = {32};
+        return c;
+    };
+
+    Options flood_opts;
+    flood_opts.duration = 7200.0;
+    flood_opts.sample_interval = 30.0;
+    flood_opts.cpu_threads = 1;
+
+    const Case base_case = make_flood_case(0.0);
+    const Case stor_case = make_flood_case(45.0);
+    validate(base_case, flood_opts);
+    validate(stor_case, flood_opts);
+
+    const Result cpu_base = solve_cpu(base_case, flood_opts, scheme);
+    const Result cpu_stor = solve_cpu(stor_case, flood_opts, scheme);
+    require(mass_error(stor_case, cpu_stor) < 1e-12, "FP64 compound storage flood water balance");
+
+    double peak_base = 0.0;
+    double peak_stor = 0.0;
+    for (const auto& s : cpu_base.samples) peak_base = std::max(peak_base, s.discharge);
+    for (const auto& s : cpu_stor.samples) peak_stor = std::max(peak_stor, s.discharge);
+    require(peak_stor < 0.85 * peak_base, "compound dead storage attenuates downstream flood peak");
+
+    if (use_metal) {
+        const Result gpu_stor = solve_metal(stor_case, flood_opts, metallib, scheme);
+        require(mass_error(stor_case, gpu_stor) < 2e-5, "Metal compound storage flood water balance");
+        compare_final_states(stor_case, gpu_stor, cpu_stor);
+    }
+}
+
 } // namespace
 
 void verify(const std::filesystem::path& metallib, bool use_metal) {
     check_validation_and_port_errors(metallib, use_metal);
     check_discordant_junction(metallib, use_metal);
     check_steady_manning(metallib, use_metal, Scheme::first_order);
+    check_compound_storage(metallib, use_metal, Scheme::first_order);
     check_lateral_sources(metallib, use_metal, Scheme::first_order);
     Options options;
     options.cpu_threads = 1;
@@ -818,6 +918,7 @@ void verify_second_order(const std::filesystem::path& metallib, bool use_metal) 
     }
 
     check_steady_manning(metallib, use_metal, Scheme::second_order);
+    check_compound_storage(metallib, use_metal, Scheme::second_order);
     check_lateral_sources(metallib, use_metal, Scheme::second_order);
 
     options.duration = 12.0 * 3600.0;

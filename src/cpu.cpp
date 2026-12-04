@@ -384,7 +384,7 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                         const auto upd2 = imex_stage2<true>(
                             cell, u0, carry.q_part, carry.theta, a2, euler_area, dq2, state_dt);
                         const State<T> updated = upd2.state;
-                        const T rate = detail::rate(cell, detail::water(upd2.h, updated));
+                        const T rate = detail::rate(cell, detail::water(cell, upd2.h, updated));
                         if (!valid_state(updated) || !std::isfinite(rate) || rate < T(0)) {
                             invalid_cells[tile] = i;
                             return;
@@ -482,7 +482,7 @@ Result solve(const Case& input, const Options& options, Scheme scheme,
                                 cell, current[i], left, right, q_lat, state_dt);
                             if (cell.manning != T(0) && st.discharge != T(0) && st.area > T(0)) {
                                 st.discharge = detail::manning_discharge(
-                                    cell, st.area, st.discharge, depth(cell, st.area), state_dt);
+                                    cell, st.discharge, depth(cell, st.area), state_dt);
                             }
                             updated = st;
                             lat_net += static_cast<double>(vol);
@@ -547,7 +547,8 @@ Result solve_cpu_fp32(const Case& input, const Options& options, Scheme scheme) 
     boundaries.reserve(input.boundaries.size());
     sources.reserve(input.sources.size());
     for (const auto cell : input.cells) {
-        cells.emplace_back(cell.bed, cell.width, cell.side_slope, cell.dx, cell.manning, cell.cfl_dx);
+        cells.emplace_back(cell.bed, cell.width, cell.side_slope, cell.dx, cell.manning, cell.cfl_dx,
+                           cell.storage_depth, cell.storage_slope);
     }
     for (const auto state : input.initial) initial.emplace_back(state.area, state.discharge);
     for (const auto bc : input.boundaries) {

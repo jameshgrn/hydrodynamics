@@ -30,6 +30,13 @@ struct Cell {
     T dx;
     T manning;
     T cfl_dx; // Minimum length of this cell and its adjacent cells, including across junctions.
+#ifdef __METAL_VERSION__
+    T storage_depth;
+    T storage_slope;
+#else
+    T storage_depth = T(0);
+    T storage_slope = T(0);
+#endif
 };
 
 template<class T>
@@ -117,6 +124,8 @@ struct ReconstructedFace {
     T depth;
     T velocity;
     T pressure_correction;
+    T storage_depth;
+    T storage_slope;
 };
 
 template<class T>
