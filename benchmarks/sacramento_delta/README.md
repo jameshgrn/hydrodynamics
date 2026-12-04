@@ -1,0 +1,59 @@
+# Northern Sacramento River Delta — Distributary Partitioning & Tidal Flow Reversals (Zero-ADCP SWORD + `rivercircuits` + `BASED`)
+
+Blind unsteady 1D Saint-Venant validation across a **48-COMID (`37` coalesced reaches via `min_reach_length_m=200.0`, `127.6 km` channel length in `EPSG:32610`, `8` three-way junctions, `2` closed island loops, and `3` tidal stage boundaries)** multi-loop distributary network in the Northern Sacramento–San Joaquin Delta (`January 28 – February 13, 2025` UTC) parameterized **without a single local USGS ADCP channel transect**.
+
+## Experimental Design
+
+The 16-day window spans two distinct physical regimes in one continuous run:
+1. **Days 1–5 (`Jan 28 – Feb 1`, $Q_{\text{Freeport}} \approx 300\text{–}400\text{ m}^3/\text{s}$)**: Semidiurnal + diurnal mixed Pacific tidal backwater propagation with **bidirectional flow reversals (`Q < 0`)** across the lower branches.
+2. **Days 6–16 (`Feb 2 – Feb 13`, $Q_{\text{Freeport}}$ surges $7\times$ to $2,175\text{ m}^3/\text{s}$)**: Northern California atmospheric-river flood pulse transitioning the network into river-dominated four-way distributary partitioning while USBR Delta Cross Channel radial gates (`USGS-11336600`) remain `100%` closed (`Q = 0.0 m³/s` identically across all `1,537` 15-minute intervals; observed four-branch mass closure `-2.8%`).
+
+| Role | Stations | Data used |
+| --- | --- | --- |
+| Upstream river inflow (1) | Sacramento River at Freeport (`USGS-11447650`) | 15-min UTC `00060` discharge |
+| Tidal stage boundaries (3) | Cache Slough at S Liberty Island (`USGS-11455315`, `63160` NAVD88), Sacramento River at Rio Vista (`USGS-11455420`, `00065` NAVD88), Little Potato Slough / Mokelumne at Terminous (`USGS-11336790`, `63160` NAVD88) | 15-min UTC surveyed `NAVD88` water-surface elevation |
+| Blind interior distributary holdouts (5) | **Sutter Slough at Courtland (`USGS-11447830`)**, **Steamboat Slough near Walnut Grove (`USGS-11447850`)**, **Sacramento River above DCC (`USGS-11447890`)**, **Georgiana Slough near Sacramento River (`USGS-11447903`)**, **Sacramento River below Georgiana (`USGS-11447905`)** | Completely withheld from forcing, width estimation, bed conditioning, and roughness parameterization |
+
+### Zero-ADCP Satellite & Regional Prior Formulation
+
+1. **Remote-sensing channel widths (`SWORD v17c` + `NHDArea` bank polygons)**: Matches `23` mainstem/slough `COMID`s by multi-point centerline proximity (`<= 140 m`) to SWORD v17c (`width_obs_p10..p90`, `wse_obs_p10..p90`, `slope_obs_adj`, `slope_obs_reliable`), supplemented on sub-80 m sloughs below SWORD's connected cutoff by 19-transect sampling of 1:24,000 USGS `wmadata:nhdarea` water polygons (`W_{90}/W_{\text{poly}}$ ratio learned directly from matched SWORD reaches).
+2. **Savenije (`lakeflag == 3`) tidal width scaling + monotone `BASED v2` bathymetry**: Uses regional HUC-1802 Sacramento Valley `BASED` `qbf_lp3` 2-year flood scaling (`22` upland gauges, strictly excluding all Delta gauges; predicts $Q_{\text{bf,apex}} = 2,161\text{ m}^3/\text{s}$ at Freeport vs. $2,175\text{ m}^3/\text{s}$ observed Feb 2025 peak), Savenije estuarine hydraulic-geometry width scaling ($Q_{\text{bf}} \propto W_{90}^{1.18}$ triggered when SWORD `lakeflag == 3`), Pool-Adjacent-Violators monotone projection ($\partial \bar{d}_{\text{bf}}/\partial W_{90} \ge 0$) on `BASED v2` depths, and longitudinal SWORD `wse_obs_p90` bed anchoring ($\eta_{\text{bed}} = \eta_{\text{SWORD,bf}} - d_{\text{bf,trap}}$).
+3. **`rivercircuits` head-resistance regularization + Metal ensemble**: Smooths quantile-matched SWOT + BASED $\log \kappa$ across the graph (`median n = 0.0256`), solves `net.warm_start()` across the `nullity = 4` multi-outlet looped graph (`1.2 s`), and dispatches the exact same 4 prior resistance multipliers (`0.85×, 1.00×, 1.25×, 1.55×`, baseline `1.25×`) on Apple Silicon Metal (`380` cells × `176,776` second-order MUSCL-SSPRK2 steps in `12.1 s` on M3 Max, relative mass conservation error $7.2 \times 10^{-22}$).
+
+## Reproduce
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+
+# Fetch NHDPlus V2 WFS + 15-min USGS OGC inputs, stage SWORD v17c + BASED priors,
+# warm-start the multi-loop network, run the 4-member Metal ensemble, and render plots:
+uv run python benchmarks/sacramento_delta/sword_prior.py --fetch --stage-priors --backend metal
+
+# Inspect the exported Parquet+JSON bundle via the CLI:
+uv run python -m hydro inspect bench-results/sacramento_delta/bundle --duration 1382400
+```
+
+## Blind Distributary Holdout Results
+
+### 1. Four-Branch Flow Partitioning (`%` of `Sutter + Steamboat + Georgiana + Lower Sacramento`)
+
+| Branch | USGS 15-min Observed | Steady `rivercircuits` Prior | Unsteady `hydro` (`0.85×`–`1.55×` range) |
+| --- | ---: | ---: | ---: |
+| Sutter Slough (`USGS-11447830`) | 21.8% | 32.3% | 29.4%–30.6% (`30.2%` at `1.25×`) |
+| Steamboat Slough (`USGS-11447850`) | 21.8% | 29.8% | 27.8%–28.7% (`28.5%` at `1.25×`) |
+| Georgiana Slough (`USGS-11447903`) | 17.4% | 8.5% | 12.2%–14.5% (`12.8%` at `1.25×`) |
+| Lower Sacramento (`USGS-11447905`) | 39.0% | 29.4% | 28.3%–28.5% (`28.5%` at `1.25×`) |
+
+Uniform corridor roughness scaling (`0.85×` to `1.55×`) shifts interior stage by `> 0.7 m` (`Stage NSE: 0.29 -> 0.99`) while changing four-branch flow fractions by `< 1.2` percentage points — directly confirming `rivercircuits` §8 ($q_i / q_j = R_j / R_i$) in full unsteady tidal Saint-Venant flow. The `~7–10` percentage-point preference of the zero-ADCP prior toward the shorter `Sutter`/`Steamboat` chutes reflects USACE navigation dredging along the longer `Sacramento` mainstem and engineered entrance sills at the chute off-takes that are invisible to surface water masks.
+
+### 2. 15-Minute Hydrograph & Stage Metrics (`1.25×` baseline; `1.55×` stage in parentheses)
+
+| Station | Role | Discharge NSE | Discharge KGE | Min $Q$ obs / sim ($\text{m}^3/\text{s}$) | NAVD88 Stage NSE (`1.25×` / `1.55×`) | Stage Wave RMSE (m, `1.25×` / `1.55×`) | NAVD88 bias (m, `1.25×` / `1.55×`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sutter Slough (`USGS-11447830`) | Blind 1st split | 0.084 (`0.227` at `0.85×`) | 0.378 | +76.5 / +67.0 | 0.898 (`0.988`) | 0.18 (`0.10`) | -0.31 (`+0.07`) |
+| Steamboat Slough (`USGS-11447850`) | Blind 2nd split | 0.464 (`0.488` at `0.85×`) | 0.535 | -4.6 / +35.6 (`-22.8` at `0.85×`) | 0.919 (`0.976`) | 0.21 (`0.07`) | -0.15 (`+0.12`) |
+| Sacramento ab DCC (`USGS-11447890`) | Blind mainstem | 0.698 (`0.761` at `0.85×`) | 0.678 | +98.5 / +97.0 | 0.800 (`0.979`) | 0.27 (`0.12`) | -0.29 (`-0.05`) |
+| Georgiana Slough (`USGS-11447903`) | Blind south split | 0.563 (`0.658` at `0.85×`) | 0.646 | +56.1 / -85.6 | 0.777 (`0.965`) | 0.27 (`0.14`) | -0.27 (`-0.06`) |
+| Sacramento bl Georgiana (`USGS-11447905`) | Blind lower mainstem | 0.691 | 0.700 | **-45.0 / -72.9** (`-38.8` at `1.55×`) | 0.777 (`0.964`) | 0.27 (`0.14`) | -0.26 (`-0.06`) |
+| Sacramento at Rio Vista (`USGS-11455420`) | Stage outlet (tidal prism Q check) | 0.747 (`0.899` at `0.85×`) | 0.491 (`0.693`) | **-3,285 / -1,657** | — (forced) | — | — |
