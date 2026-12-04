@@ -318,7 +318,7 @@ def render_stage_eki_figure(
     ax_split.spines["top"].set_visible(False)
     ax_split.spines["right"].set_visible(False)
 
-    # Panel b: Morozov semi-convergence & Kirchhoff nullspace U-curve across iterations 0..3
+    # Panel b: Stage EKI convergence to Morozov discrepancy floor across iterations 0..3
     ax_u = fig.add_subplot(gs[1, 0])
     traj = summary["continuous_iteration_trajectory"]
     iters = np.array([int(row["iteration"]) for row in traj], dtype=np.int64)
@@ -335,23 +335,29 @@ def render_stage_eki_figure(
     )
     ax_u.axvline(stop_it, color="#009E73", lw=1.0, ls=":", alpha=0.85)
     ax_u2.axhline(100.0 * MOROZOV_STRUCTURAL_RMSE_M, color="#D55E00", lw=0.9, ls=":", alpha=0.75)
+    annot_x = float(stop_it) - 0.85 if stop_it >= len(iters) - 1 else float(stop_it)
+    annot_y = (
+        max(0.55, float(mae_vals[stop_it]) - 1.35) if stop_it >= len(iters) - 1 else float(mae_vals[stop_it]) + 1.55
+    )
     ax_u.annotate(
         f"Morozov stop\n({mae_vals[stop_it]:.1f} pp)",
         xy=(stop_it, mae_vals[stop_it]),
-        xytext=(stop_it, mae_vals[stop_it] + 1.55),
+        xytext=(annot_x, annot_y),
         ha="center",
+        va="center",
         fontsize=6.6,
         fontweight="bold",
         color="#006d4f",
         arrowprops={"arrowstyle": "->", "color": "#006d4f", "lw": 0.8},
     )
+    ax_u.set_xlim(-0.15, float(iters[-1]) + 0.18)
     ax_u.set_xticks(iters)
     ax_u.set_xticklabels([f"Iter {k}" for k in iters])
-    ax_u.set_ylim(max(0.0, float(np.min(mae_vals)) - 1.8), float(np.max(mae_vals)) + 1.8)
+    ax_u.set_ylim(0.0, float(np.max(mae_vals)) + 1.8)
     ax_u2.set_ylim(0.0, float(np.max(wse_cm)) + 5.0)
     ax_u.set_ylabel("Blind 4-way Q MAE (pp)", color="#006d4f")
     ax_u2.set_ylabel("WSE RMSE (cm)", color="#b04a00")
-    ax_u.set_title("b   Morozov stopping vs. Kirchhoff nullspace", loc="left", fontweight="bold")
+    ax_u.set_title("b   Stage EKI convergence to Morozov floor", loc="left", fontweight="bold")
     ax_u.spines["top"].set_visible(False)
     ax_u2.spines["top"].set_visible(False)
     ax_u.legend(

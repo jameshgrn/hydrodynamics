@@ -340,6 +340,30 @@ def _isotonic_increasing(x: np.ndarray, y: np.ndarray) -> np.ndarray:
     return out
 
 
+def _apex_anchored_estuarine_depths(
+    w90_arr: np.ndarray,
+    w90_apex: float,
+    d_apex_bar: float,
+    *,
+    f_exp: float = 0.38,
+    b_w_exp: float = 0.85,
+    max_width_ratio: float = 1.35,
+) -> np.ndarray:
+    """Scale estuarine distributary bankfull mean depth from the river-dominated delta apex."""
+    if w90_apex <= 0.0 or d_apex_bar <= 0.0:
+        raise ValueError(
+            f"Estuarine depth scaling requires positive apex width ({w90_apex}) and depth ({d_apex_bar}); "
+            "check apex COMID geometry and BASED v2 evaluation."
+        )
+    if np.any(w90_arr <= 0.0):
+        raise ValueError(
+            f"Estuarine depth scaling requires all reach widths w90_arr > 0 (min={float(np.min(w90_arr)):.3f}); "
+            "check SWORD/NHDArea width conditioning."
+        )
+    w90_eff = np.minimum(w90_arr, max_width_ratio * w90_apex)
+    return d_apex_bar * ((w90_eff / w90_apex) ** (f_exp / b_w_exp))
+
+
 def _sample_water_polygon_width(line: LineString, water_poly: Any) -> float:
     length = float(line.length)
     if length < 5.0:
@@ -790,11 +814,25 @@ def build_sacramento_delta_case(
     s_50_prior = np.where(sw_reliable & np.isfinite(sw_slope), sw_slope, 2.2e-5)
     s_bf_prior = np.clip(s_50_prior * 3.0, 4.5e-5, 2.5e-4)
 
-    # Project BASED v2 depths onto monotone non-decreasing depth(W_90) to remove unconstrained XGBoost leaf cliffs
-    d_bar_raw = _eval_based_v2(based_json, q_bf_geom, w90_arr, s_bf_prior)
-    # Cap tidal-funnel width at trunk width when enforcing depth monotonicity so 900m bay mouths don't over-deepen
-    w90_eff_for_depth = np.minimum(w90_arr, 1.25 * w90_apex)
-    d_bar_bf = _isotonic_increasing(w90_eff_for_depth, d_bar_raw)
+    if is_tidal_sword:
+        # Evaluate BASED v2 strictly at the river-dominated delta apex (Freeport) where unidirectional
+        # flood scaling holds, then scale tidal distributary mean depth via Savenije-Parker regime
+        # geometry d_bar_bf = d_apex * (W_eff / W_apex)^(f / b_w), with f = 0.38, b_w = 0.85
+        apex_idx = cid_to_idx[15048349]
+        d_apex_bar = float(
+            _eval_based_v2(
+                based_json,
+                np.array([qbf_apex], dtype=np.float64),
+                np.array([w90_apex], dtype=np.float64),
+                np.array([float(s_bf_prior[apex_idx])], dtype=np.float64),
+            )[0]
+        )
+        d_bar_bf = _apex_anchored_estuarine_depths(w90_arr, w90_apex, d_apex_bar)
+    else:
+        # Project BASED v2 depths onto monotone non-decreasing depth(W_90) on upland networks
+        d_bar_raw = _eval_based_v2(based_json, q_bf_geom, w90_arr, s_bf_prior)
+        w90_eff_for_depth = np.minimum(w90_arr, 1.25 * w90_apex)
+        d_bar_bf = _isotonic_increasing(w90_eff_for_depth, d_bar_raw)
 
     a_bf = w90_arr * d_bar_bf
     w0_arr = np.maximum(0.72 * w10_arr, w90_arr - 2.0 * z_arr * (0.55 * d_bar_bf))
@@ -810,14 +848,14 @@ def build_sacramento_delta_case(
 
     rel_mask = sw_reliable & np.isfinite(sw_slope)
     kappa_rel = g_50_est[rel_mask] * np.sqrt(sw_slope[rel_mask]) / np.maximum(q_50_geom[rel_mask], 25.0)
-    kappa_med_rel = float(np.clip(np.median(kappa_rel), 0.022, 0.042)) if len(kappa_rel) > 0 else 0.029
+    kappa_med_rel = float(np.clip(np.median(kappa_rel), 0.018, 0.042)) if len(kappa_rel) > 0 else 0.027
 
     smoothness = 0.60
     k_mat = lil_matrix((n_reaches, n_reaches), dtype=np.float64)
     k_rhs = np.zeros(n_reaches, dtype=np.float64)
     for i in range(n_reaches):
         if rel_mask[i]:
-            ki = float(np.clip(g_50_est[i] * np.sqrt(sw_slope[i]) / max(q_50_geom[i], 25.0), 0.020, 0.045))
+            ki = float(np.clip(g_50_est[i] * np.sqrt(sw_slope[i]) / max(q_50_geom[i], 25.0), 0.017, 0.045))
             k_mat[i, i] += 1.0
             k_rhs[i] = 1.0 * np.log(ki)
         else:
