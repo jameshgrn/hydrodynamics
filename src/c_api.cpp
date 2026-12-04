@@ -12,7 +12,7 @@
 
 namespace {
 
-static_assert(sizeof(HydroCell) == 48 && sizeof(HydroCell) == sizeof(hydro::Cell<double>) &&
+static_assert(sizeof(HydroCell) == 64 && sizeof(HydroCell) == sizeof(hydro::Cell<double>) &&
               alignof(HydroCell) == alignof(hydro::Cell<double>));
 static_assert(sizeof(HydroState) == 16 && sizeof(HydroState) == sizeof(hydro::State<double>) &&
               alignof(HydroState) == alignof(hydro::State<double>));

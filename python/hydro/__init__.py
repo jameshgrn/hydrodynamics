@@ -37,6 +37,7 @@ from ._core import (
     resolve_backend,
     sample_times,
     solve,
+    total_area_from_depth,
 )
 from ._diagnostics import Diagnostic, inspect_network
 from ._ensemble import EnsembleResult, solve_ensemble, sweep_ensemble
@@ -176,6 +177,8 @@ class Network:
         width,
         side_slope=0.0,
         manning=0.0,
+        storage_depth=0.0,
+        storage_slope=0.0,
         initial_stage=None,
         initial_area=None,
         initial_discharge=0.0,
@@ -193,6 +196,8 @@ class Network:
             "width": width,
             "side_slope": side_slope,
             "manning": manning,
+            "storage_depth": storage_depth,
+            "storage_slope": storage_slope,
             "initial_discharge": initial_discharge,
             "initial_stage" if initial_stage is not None else "initial_area": (
                 initial_stage if initial_stage is not None else initial_area
@@ -233,6 +238,8 @@ class Network:
         width_arr = bc["width"]
         side_arr = bc["side_slope"]
         manning_arr = bc["manning"]
+        s_depth_arr = bc["storage_depth"]
+        s_slope_arr = bc["storage_slope"]
         q_arr = bc["initial_discharge"]
 
         if (dx_arr <= 0.0).any():
@@ -243,13 +250,17 @@ class Network:
             raise ValueError(f"side_slope in reach {name!r} must be non-negative")
         if (manning_arr < 0.0).any():
             raise ValueError(f"manning in reach {name!r} must be non-negative")
+        if (s_depth_arr < 0.0).any():
+            raise ValueError(f"storage_depth in reach {name!r} must be non-negative")
+        if (s_slope_arr < 0.0).any():
+            raise ValueError(f"storage_slope in reach {name!r} must be non-negative")
 
         if initial_stage is not None:
             stage_arr = bc["initial_stage"]
             if (stage_arr < bed_arr).any():
                 raise ValueError(f"initial_stage in reach {name!r} must be >= bed")
             depth = stage_arr - bed_arr
-            area_arr = depth * (width_arr + side_arr * depth)
+            area_arr = total_area_from_depth(depth, width_arr, side_arr, s_depth_arr, s_slope_arr)
         else:
             area_arr = bc["initial_area"]
             if (area_arr < 0.0).any():
@@ -271,6 +282,8 @@ class Network:
         cells_rec["dx"] = dx_arr
         cells_rec["manning"] = manning_arr
         cells_rec["cfl_dx"] = dx_arr
+        cells_rec["storage_depth"] = s_depth_arr
+        cells_rec["storage_slope"] = s_slope_arr
 
         state_rec = np.empty(count, dtype=STATE_DTYPE)
         state_rec["area"] = area_arr
@@ -930,6 +943,24 @@ class Network:
                     )
                 ),
                 location=GaugeLocation(reach=g.reach, distance_m=g.distance_m),
+                storage_depth_m=(
+                    float(case.cells["storage_depth"][g.left_cell])
+                    if g.right_cell is None
+                    else _lerp_scalar(
+                        float(case.cells["storage_depth"][g.left_cell]),
+                        float(case.cells["storage_depth"][g.right_cell]),
+                        g.weight,
+                    )
+                ),
+                storage_slope=(
+                    float(case.cells["storage_slope"][g.left_cell])
+                    if g.right_cell is None
+                    else _lerp_scalar(
+                        float(case.cells["storage_slope"][g.left_cell]),
+                        float(case.cells["storage_slope"][g.right_cell]),
+                        g.weight,
+                    )
+                ),
             )
             for g in self._gauges
         )

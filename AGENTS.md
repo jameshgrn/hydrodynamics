@@ -36,7 +36,7 @@ sec = hydro.fit_transect(stations_m, elevations_m, stage_range=(2.0, 12.0), mann
 
 net = hydro.Network()
 net.add_reach("main", dx=250.0, bed=bed_z, width=sec.width_m, side_slope=sec.side_slope,
-              manning=sec.manning, initial_stage=bed_z + 2.0)
+              manning=sec.manning, storage_depth=4.5, storage_slope=20.0, initial_stage=bed_z + 2.0)
 net.add_series_boundary("main", "left", "discharge", times=[0.0, 86400.0], values=[800.0, 2400.0])
 net.add_pulse_boundary("main", "right", "stage", base=10.0)
 # Optional point or distributed lateral inflows (> 0) and diversions/losses (< 0):
@@ -60,8 +60,8 @@ ds = res.to_xarray()  # or res.to_dataframe(), res.to_polars(), res.to_arrow()
 ### 2. Tabular & Hydrography Input (`Network.from_tables` / `Network.from_hydrography`)
 
 Pass dicts, Pandas/Polars/GeoPandas DataFrames, PyArrow tables, or DuckDB relations (with optional `epoch=...` or `timestamp` columns in `boundary_series` / `source_series` so `Result` / `EnsembleResult` carry UTC `timestamps`):
-- `Network.from_hydrography(reaches, max_dx=500.0, min_reach_length_m=0.0, ...)`: discretizes 1-row-per-reach tables (`reach`, `width`, `length_m` or metric `LineString` `geometry`, `from_node`/`to_node` or `to_reach`, and `slope` [topologically integrated from `outlet_bed`] or `up_bed`/`dn_bed` or `bed`), optionally coalesces short serial sliver reaches (`< min_reach_length_m`), and snaps `Point` / `(x, y)` `gauges`, `sources`, and `source_series` onto reach centerlines.
-- `cells` (required for `from_tables`): `reach`, `dx`, `bed`, `width`, `initial_stage` (or `initial_area`), optional `cell_index`, `side_slope`, `manning`, `initial_discharge`.
+- `Network.from_hydrography(reaches, max_dx=500.0, min_reach_length_m=0.0, ...)`: discretizes 1-row-per-reach tables (`reach`, `width`, `length_m` or metric `LineString` `geometry`, `from_node`/`to_node` or `to_reach`, optional `side_slope`, `manning`, `storage_depth`, `storage_slope`, and `slope` [topologically integrated from `outlet_bed`] or `up_bed`/`dn_bed` or `bed`), optionally coalesces short serial sliver reaches (`< min_reach_length_m`), and snaps `Point` / `(x, y)` `gauges`, `sources`, and `source_series` onto reach centerlines.
+- `cells` (required for `from_tables`): `reach`, `dx`, `bed`, `width`, `initial_stage` (or `initial_area`), optional `cell_index`, `side_slope`, `manning`, `storage_depth`, `storage_slope`, `initial_discharge`.
 - Topology (pass `reaches` **or** explicit `junctions`/`links`):
   - `reaches`: `reach` plus either (`from_node`, `to_node`) or directed `to_reach` (scalar, list, or multi-row edge list; degree-1 external ports, degree-2 cell-to-cell serial links, degree-3 junctions, degree-4+ auto-split into 3-way junctions).
   - `junctions` / `links`: explicit 3-way `junctions` (`reach_1..3`, `end_1..3`) and/or serial `links` (`upstream_reach`, `downstream_reach`, matching `net.add_link(up, dn)`).

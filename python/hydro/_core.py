@@ -57,6 +57,8 @@ CELL_DTYPE = np.dtype(
         ("dx", np.float64),
         ("manning", np.float64),
         ("cfl_dx", np.float64),
+        ("storage_depth", np.float64),
+        ("storage_slope", np.float64),
     ],
     align=True,
 )
@@ -129,7 +131,7 @@ LATERAL_SOURCE_DTYPE = np.dtype(
     align=True,
 )
 
-_EXPECTED_ITEMSIZES = (48, 16, 8, 8, 12, 48, 16, 16, 56)
+_EXPECTED_ITEMSIZES = (64, 16, 8, 8, 12, 48, 16, 16, 56)
 _ACTUAL_ITEMSIZES = tuple(
     dt.itemsize
     for dt in (
@@ -388,6 +390,47 @@ class Case:
         )
 
 
+def conveyance_area_from_depth(
+    depth: np.ndarray,
+    width: np.ndarray,
+    side_slope: np.ndarray,
+) -> np.ndarray:
+    """Compute active conveyance area `h * (width + side_slope * h)`."""
+    return depth * (width + side_slope * depth)
+
+
+def total_area_from_depth(
+    depth: np.ndarray,
+    width: np.ndarray,
+    side_slope: np.ndarray,
+    storage_depth: np.ndarray,
+    storage_slope: np.ndarray,
+) -> np.ndarray:
+    """Compute total cross-sectional area including off-channel dead storage above `storage_depth`."""
+    over = np.maximum(0.0, depth - storage_depth)
+    return depth * (width + side_slope * depth) + storage_slope * over * over
+
+
+def depth_from_total_area(
+    area: np.ndarray,
+    width: np.ndarray,
+    side_slope: np.ndarray,
+    storage_depth: np.ndarray,
+    storage_slope: np.ndarray,
+) -> np.ndarray:
+    """Invert piecewise quadratic `total_area_from_depth` to water depth `h >= 0`."""
+    h_base = 2.0 * area / (width + np.sqrt(width * width + 4.0 * side_slope * area))
+    a_thresh = storage_depth * (width + side_slope * storage_depth)
+    active = (storage_slope > 0.0) & (area > a_thresh)
+    if not np.any(active):
+        return h_base
+    da = np.maximum(0.0, area - a_thresh)
+    b_thresh = width + 2.0 * side_slope * storage_depth
+    z_tot = side_slope + storage_slope
+    dh = 2.0 * da / (b_thresh + np.sqrt(b_thresh * b_thresh + 4.0 * z_tot * da))
+    return np.where(active, storage_depth + dh, h_base)
+
+
 @dataclass(frozen=True, slots=True)
 class GaugeLocation:
     """Spatial position of a gauge along a named reach."""
@@ -405,6 +448,8 @@ class GaugeStation:
     width_m: float
     side_slope: float
     location: GaugeLocation | None = None
+    storage_depth_m: float = 0.0
+    storage_slope: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -442,33 +487,46 @@ class Result:
         return np.maximum(0.0, self.stage - bed_row)
 
     @property
+    def conveyance_area(self) -> np.ndarray:
+        h = self.depth
+        width_row = np.array([s.width_m for s in self.stations], dtype=np.float64)
+        side_row = np.array([s.side_slope for s in self.stations], dtype=np.float64)
+        return conveyance_area_from_depth(h, width_row, side_row)
+
+    @property
     def area(self) -> np.ndarray:
         h = self.depth
         width_row = np.array([s.width_m for s in self.stations], dtype=np.float64)
         side_row = np.array([s.side_slope for s in self.stations], dtype=np.float64)
-        return h * (width_row + side_row * h)
+        s_depth_row = np.array([s.storage_depth_m for s in self.stations], dtype=np.float64)
+        s_slope_row = np.array([s.storage_slope for s in self.stations], dtype=np.float64)
+        return total_area_from_depth(h, width_row, side_row, s_depth_row, s_slope_row)
 
     @property
     def top_width(self) -> np.ndarray:
         h = self.depth
         width_row = np.array([s.width_m for s in self.stations], dtype=np.float64)
         side_row = np.array([s.side_slope for s in self.stations], dtype=np.float64)
-        return width_row + 2.0 * side_row * h
+        s_depth_row = np.array([s.storage_depth_m for s in self.stations], dtype=np.float64)
+        s_slope_row = np.array([s.storage_slope for s in self.stations], dtype=np.float64)
+        return width_row + 2.0 * side_row * h + 2.0 * s_slope_row * np.maximum(0.0, h - s_depth_row)
 
     @property
     def velocity(self) -> np.ndarray:
         h = self.depth
-        a = self.area
-        u = np.divide(self.discharge, a, out=np.zeros_like(self.discharge), where=a > 0.0)
+        a_conv = self.conveyance_area
+        u = np.divide(self.discharge, a_conv, out=np.zeros_like(self.discharge), where=a_conv > 0.0)
         return np.where(h > DRY_DEPTH, u, 0.0)
 
     @property
     def froude(self) -> np.ndarray:
         h = self.depth
-        a = self.area
-        tw = self.top_width
+        a_conv = self.conveyance_area
+        width_row = np.array([s.width_m for s in self.stations], dtype=np.float64)
+        side_row = np.array([s.side_slope for s in self.stations], dtype=np.float64)
+        b_conv = width_row + 2.0 * side_row * h
         u = self.velocity
-        c = np.sqrt(GRAVITY * np.divide(a, tw, out=np.zeros_like(a), where=tw > 0.0))
+        c = np.sqrt(GRAVITY * np.divide(a_conv, b_conv, out=np.zeros_like(a_conv), where=b_conv > 0.0))
         return np.divide(np.abs(u), c, out=np.zeros_like(u), where=(h > DRY_DEPTH) & (c > 0.0))
 
     def to_dict(self) -> dict[str, np.ndarray]:
@@ -635,6 +693,8 @@ def solve(
             width_m=float(case.cells["width"][cell_idx]),
             side_slope=float(case.cells["side_slope"][cell_idx]),
             location=None,
+            storage_depth_m=float(case.cells["storage_depth"][cell_idx]),
+            storage_slope=float(case.cells["storage_slope"][cell_idx]),
         )
         for cell_idx in case.gauges
     )

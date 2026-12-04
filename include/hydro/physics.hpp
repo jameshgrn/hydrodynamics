@@ -55,8 +55,11 @@ template<class T> inline T pressure(T width, T side_slope, T h) {
     return gravity<T>() * h * h * (T(0.5) * width + (side_slope * h) / T(3));
 }
 
-template<class T> inline T wave_speed(T a, T width, T side_slope, T h) {
-    return sqrt(gravity<T>() * a / (width + T(2) * side_slope * h));
+template<class T>
+inline T wave_speed(T a_conv, T width, T side_slope, T storage_depth, T storage_slope, T h, T u) {
+    const T b_conv = width + T(2) * side_slope * h;
+    const T b_dead = T(2) * storage_slope * larger(T(0), h - storage_depth);
+    return sqrt((gravity<T>() * a_conv + u * u * b_dead) / (b_conv + b_dead));
 }
 
 template<class T> struct Water {
@@ -66,11 +69,26 @@ template<class T> struct Water {
 
 } // namespace detail
 
-template<class T> inline T area(Cell<T> cell, T h) {
+template<class T> inline T conveyance_area(Cell<T> cell, T h) {
     return h * (cell.width + cell.side_slope * h);
 }
 
+template<class T> inline T area(Cell<T> cell, T h) {
+    const T over = detail::larger(T(0), h - cell.storage_depth);
+    return conveyance_area(cell, h) + cell.storage_slope * over * over;
+}
+
 template<class T> inline T depth(Cell<T> cell, T a) {
+    if (cell.storage_slope > T(0)) {
+        const T a_thresh = conveyance_area(cell, cell.storage_depth);
+        if (a > a_thresh) {
+            const T da = a - a_thresh;
+            const T b_thresh = cell.width + T(2) * cell.side_slope * cell.storage_depth;
+            const T z_total = cell.side_slope + cell.storage_slope;
+            return cell.storage_depth +
+                   T(2) * da / (b_thresh + detail::sqrt(b_thresh * b_thresh + T(4) * z_total * da));
+        }
+    }
     // Rationalized positive root of m*h^2 + b*h - A = 0, also valid for m=0.
     return T(2) * a / (cell.width + detail::sqrt(cell.width * cell.width +
                                                 T(4) * cell.side_slope * a));
@@ -78,18 +96,24 @@ template<class T> inline T depth(Cell<T> cell, T a) {
 
 namespace detail {
 
-template<class T> inline Water<T> water(T h, State<T> state) {
-    return {h, h > dry_depth<T>() ? state.discharge / state.area : T(0)};
+template<class T> inline Water<T> water(Cell<T> cell, T h, State<T> state) {
+    return {h, h > dry_depth<T>() ? state.discharge / conveyance_area(cell, h) : T(0)};
 }
 
 template<class T> inline Water<T> water(Cell<T> cell, State<T> state) {
-    return water(depth(cell, state.area), state);
+    return water(cell, depth(cell, state.area), state);
+}
+
+template<class T> inline T rate_speed(Cell<T> cell, Water<T> w) {
+    const T absu = fabs(w.u);
+    const T c_bound = sqrt(gravity<T>() * w.h);
+    return absu + (cell.storage_slope > T(0) ? larger(c_bound, absu) : c_bound);
 }
 
 template<class T> inline T rate(Cell<T> cell, Water<T> w) {
-    // The face is no deeper than either reconstructed cell. sqrt(g*h) bounds its
-    // gravity wave speed regardless of the two section shapes.
-    return (fabs(w.u) + sqrt(gravity<T>() * w.h)) / cell.cfl_dx;
+    // The face is no deeper than either reconstructed cell. max(sqrt(g*h), |u|)
+    // bounds the compound-section wave speed for both subcritical and supercritical flow.
+    return rate_speed(cell, w) / cell.cfl_dx;
 }
 
 template<class T>
@@ -105,14 +129,20 @@ inline InterfaceFlux<T> reconstructed_flux(Cell<T> left, Water<T> wl,
     }
     const T width = smaller(left.width, right.width);
     const T side_slope = smaller(left.side_slope, right.side_slope);
-    const T al = hl * (width + side_slope * hl);
-    const T ar = hr * (width + side_slope * hr);
+    const T storage_depth = larger(left.storage_depth, right.storage_depth);
+    const T storage_slope = smaller(left.storage_slope, right.storage_slope);
+    const T a_conv_l = hl * (width + side_slope * hl);
+    const T a_conv_r = hr * (width + side_slope * hr);
+    const T hl_over = larger(T(0), hl - storage_depth);
+    const T hr_over = larger(T(0), hr - storage_depth);
+    const T al = a_conv_l + storage_slope * hl_over * hl_over;
+    const T ar = a_conv_r + storage_slope * hr_over * hr_over;
     const T ul = wet_l ? wl.u : T(0);
     const T ur = wet_r ? wr.u : T(0);
-    const T ql = ul * al;
-    const T qr = ur * ar;
-    const T cl = wet_l ? wave_speed(al, width, side_slope, hl) : T(0);
-    const T cr = wet_r ? wave_speed(ar, width, side_slope, hr) : T(0);
+    const T ql = ul * a_conv_l;
+    const T qr = ur * a_conv_r;
+    const T cl = wet_l ? wave_speed(a_conv_l, width, side_slope, storage_depth, storage_slope, hl, ul) : T(0);
+    const T cr = wet_r ? wave_speed(a_conv_r, width, side_slope, storage_depth, storage_slope, hr, ur) : T(0);
 
     const T a_minus = (wet_l && wet_r) ? smaller(ul - cl, ur - cr) : (wet_l ? ul - cl : ur - cr);
     const T a_plus  = (wet_l && wet_r) ? larger(ul + cl, ur + cr)  : (wet_l ? ul + cl : ur + cr);
@@ -137,19 +167,25 @@ template<class T> inline T outward_sign(Port port) {
     return port.end == right_end ? T(1) : T(-1);
 }
 
-template<class T> inline T impedance(Cell<T> cell, State<T> state, Water<T> w, T sign) {
-    const T top_width = cell.width + T(2) * cell.side_slope * w.h;
-    const T c = sqrt(gravity<T>() * state.area / top_width);
+template<class T> inline T impedance(Cell<T> cell, State<T>, Water<T> w, T sign) {
+    if (!(w.h > dry_depth<T>())) {
+        return T(0);
+    }
+    const T a_conv = conveyance_area(cell, w.h);
+    const T b_conv = cell.width + T(2) * cell.side_slope * w.h;
+    const T b_dead = T(2) * cell.storage_slope * larger(T(0), w.h - cell.storage_depth);
+    const T b_total = b_conv + b_dead;
+    const T c_eff = sqrt((gravity<T>() * a_conv + w.u * w.u * b_dead) / b_total);
     // One incoming and one outgoing characteristic are required at open ports.
-    return w.h > dry_depth<T>() && fabs(w.u) < c ? top_width * (c - sign * w.u) : T(0);
+    return fabs(w.u) < c_eff ? b_total * (c_eff - sign * w.u) : T(0);
 }
 
 template<class T> inline PortFlux<T> open_port(Cell<T> cell, Water<T> w, T h, T q) {
     if (!(h > dry_depth<T>())) {
         return invalid_port<T>();
     }
-    return {q, q * (q / area(cell, h)) + pressure(cell.width, cell.side_slope, h) -
-                                           pressure(cell.width, cell.side_slope, w.h)};
+    return {q, q * (q / conveyance_area(cell, h)) + pressure(cell.width, cell.side_slope, h) -
+                                                    pressure(cell.width, cell.side_slope, w.h)};
 }
 
 template<class T>
@@ -256,9 +292,13 @@ inline PortFlux<T> boundary_flux(Cell<T> cell, State<T> state, Port port,
     const T sign = detail::outward_sign<T>(port);
     if (boundary.kind == wall_boundary) {
         // The homogeneous flux with a mirror state gives zero mass flow.
-        const T q = w.u * state.area;
-        const T speed = detail::fabs(w.u) + detail::wave_speed(state.area, cell.width,
-                                                             cell.side_slope, w.h);
+        const T a_conv = conveyance_area(cell, w.h);
+        const T q = w.u * a_conv;
+        const T speed = detail::fabs(w.u) +
+                        (w.h > detail::dry_depth<T>()
+                             ? detail::wave_speed(a_conv, cell.width, cell.side_slope,
+                                                  cell.storage_depth, cell.storage_slope, w.h, w.u)
+                             : T(0));
         return {T(0), q * (w.u + sign * speed)};
     }
 
@@ -320,10 +360,14 @@ template<class T> struct UpdatedCell {
     T h;
 };
 
-template<class T> inline T manning_coeff(Cell<T> cell, T a, T h) {
+template<class T> inline T manning_coeff(Cell<T> cell, T h) {
+    const T a_conv = conveyance_area(cell, h);
+    if (!(a_conv > T(0))) {
+        return T(0);
+    }
     const T perimeter = cell.width + T(2) * h * sqrt(T(1) + cell.side_slope * cell.side_slope);
-    const T radius = a / perimeter;
-    return gravity<T>() * cell.manning * cell.manning / (a * radius * positive_cbrt(radius));
+    const T radius = a_conv / perimeter;
+    return gravity<T>() * cell.manning * cell.manning / (a_conv * radius * positive_cbrt(radius));
 }
 
 // Exact sign-preserving root of Q + alpha * |Q| * Q = rhs for alpha >= 0.
@@ -334,8 +378,8 @@ template<class T> inline T solve_quadratic_drag(T rhs, T alpha) {
     return (T(2) * rhs) / (T(1) + sqrt(T(1) + T(4) * alpha * fabs(rhs)));
 }
 
-template<class T> inline T manning_discharge(Cell<T> cell, T a, T q, T h, T dt) {
-    return solve_quadratic_drag(q, dt * manning_coeff(cell, a, h));
+template<class T> inline T manning_discharge(Cell<T> cell, T q, T h, T dt) {
+    return solve_quadratic_drag(q, dt * manning_coeff(cell, h));
 }
 
 // The fused Metal update needs the new depth for both drag and the next CFL bound.
@@ -352,7 +396,7 @@ inline UpdatedCell<T> advance_cell(Cell<T> cell, State<T> state, PortFlux<T> lef
     const bool has_drag = cell.manning != T(0) && q != T(0) && a > T(0);
     const T h = KeepDepth || has_drag ? depth(cell, a) : T(0);
     if (has_drag) {
-        q = manning_discharge(cell, a, q, h, dt);
+        q = manning_discharge(cell, q, h, dt);
     }
     return {{a, q}, h};
 }

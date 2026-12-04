@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 
+from ._core import depth_from_total_area
 from ._time import (
     coerce_series_times,
     format_epoch_iso,
@@ -405,8 +406,18 @@ def _endpoint_cell_props(net: Network, reach: str, end: ReachEnd) -> tuple[float
     bed = float(c["bed"])
     width = float(c["width"])
     side = float(c["side_slope"])
+    s_depth = float(c["storage_depth"])
+    s_slope = float(c["storage_slope"])
     area = float(st["area"])
-    depth = 2.0 * area / (width + float(np.sqrt(width * width + 4.0 * side * area)))
+    depth = float(
+        depth_from_total_area(
+            np.asarray(area, dtype=np.float64),
+            np.asarray(width, dtype=np.float64),
+            np.asarray(side, dtype=np.float64),
+            np.asarray(s_depth, dtype=np.float64),
+            np.asarray(s_slope, dtype=np.float64),
+        )
+    )
     stage = bed + depth
     q = float(st["discharge"])
     return dx, bed, width, side, stage, q
@@ -1005,6 +1016,16 @@ def network_from_tables(
     width_col = _as_float64_array(cell_cols["width"], "width", "cells")
     side_col = _as_float64_array(cell_cols["side_slope"], "side_slope", "cells") if "side_slope" in cell_cols else None
     manning_col = _as_float64_array(cell_cols["manning"], "manning", "cells") if "manning" in cell_cols else None
+    s_depth_col = (
+        _as_float64_array(cell_cols["storage_depth"], "storage_depth", "cells")
+        if "storage_depth" in cell_cols
+        else None
+    )
+    s_slope_col = (
+        _as_float64_array(cell_cols["storage_slope"], "storage_slope", "cells")
+        if "storage_slope" in cell_cols
+        else None
+    )
     q_col = (
         _as_float64_array(cell_cols["initial_discharge"], "initial_discharge", "cells")
         if "initial_discharge" in cell_cols
@@ -1046,6 +1067,8 @@ def network_from_tables(
             width=width_col[sl],
             side_slope=side_col[sl] if side_col is not None else 0.0,
             manning=manning_col[sl] if manning_col is not None else 0.0,
+            storage_depth=s_depth_col[sl] if s_depth_col is not None else 0.0,
+            storage_slope=s_slope_col[sl] if s_slope_col is not None else 0.0,
             initial_discharge=q_col[sl] if q_col is not None else 0.0,
             initial_stage=init_col[sl] if has_stage else None,
             initial_area=init_col[sl] if has_area else None,
@@ -1097,6 +1120,8 @@ def network_to_tables(network: Network) -> dict[str, pa.Table]:
                     ("width", np.float64),
                     ("side_slope", np.float64),
                     ("manning", np.float64),
+                    ("storage_depth", np.float64),
+                    ("storage_slope", np.float64),
                 ]
             ),
         )
@@ -1112,6 +1137,8 @@ def network_to_tables(network: Network) -> dict[str, pa.Table]:
             "width": pa.array(cells_arr["width"], type=pa.float64()),
             "side_slope": pa.array(cells_arr["side_slope"], type=pa.float64()),
             "manning": pa.array(cells_arr["manning"], type=pa.float64()),
+            "storage_depth": pa.array(cells_arr["storage_depth"], type=pa.float64()),
+            "storage_slope": pa.array(cells_arr["storage_slope"], type=pa.float64()),
             "initial_area": pa.array(init_arr["area"], type=pa.float64()),
             "initial_discharge": pa.array(init_arr["discharge"], type=pa.float64()),
         }

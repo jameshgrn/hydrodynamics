@@ -263,7 +263,7 @@ inline hydro::detail::UpdatedCell<float> advance_compensated(
     const bool has_drag = cell.manning != 0.0f && q != 0.0f && a > 0.0f;
     const float h = KeepDepth || has_drag ? depth(cell, a) : 0.0f;
     if (has_drag) {
-        q = hydro::detail::manning_discharge(cell, a, q, h, dt);
+        q = hydro::detail::manning_discharge(cell, q, h, dt);
     }
     return {{a, q}, h};
 }
@@ -293,7 +293,7 @@ inline hydro::detail::UpdatedCell<float> advance_compensated_lateral(
     const bool has_drag = cell.manning != 0.0f && q != 0.0f && a > 0.0f;
     const float h = KeepDepth || has_drag ? depth(cell, a) : 0.0f;
     if (has_drag) {
-        q = hydro::detail::manning_discharge(cell, a, q, h, dt);
+        q = hydro::detail::manning_discharge(cell, q, h, dt);
     }
     return {{a, q}, h};
 }
@@ -398,7 +398,7 @@ kernel void update_cells(device const Cell<float>* cells [[buffer(cell_slot)]],
                                                {right.mass, right.left_momentum}, dt);
         }
         const auto next = update.state;
-        rate = checked_rate(next, hydro::detail::rate(cell, hydro::detail::water(update.h, next)), errors);
+        rate = checked_rate(next, hydro::detail::rate(cell, hydro::detail::water(cell, update.h, next)), errors);
         output[cell_index] = next;
         area_err_out[cell_index] = err;
         if (clock.write_sample) {

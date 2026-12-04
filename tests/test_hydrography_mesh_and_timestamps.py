@@ -305,7 +305,7 @@ def test_datetime64_epoch_imperative_tabular_duckdb_polars_xarray_and_bundles(tm
     with pytest.raises(TypeError, match="epoch"):
         hydro.Network(epoch=12345)
     with pytest.raises(ValueError, match="NaT"):
-        hydro.Network(epoch=np.datetime64("NaT"))
+        hydro.Network(epoch=np.datetime64("NaT", "ns"))
     with pytest.raises(ValueError, match="no epoch"):
         net_no_epoch.warm_start(t0="2025-05-01T00:00:00Z")
     with pytest.raises(ValueError, match="exactly one of 'time_s' or 'timestamp'"):

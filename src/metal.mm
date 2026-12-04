@@ -62,7 +62,7 @@ struct DeviceSample {
 };
 
 static_assert(sizeof(Index) == 4 && sizeof(float) == 4);
-static_assert(sizeof(Cell<float>) == 24 && sizeof(State<float>) == 8);
+static_assert(sizeof(Cell<float>) == 32 && sizeof(State<float>) == 8);
 static_assert(sizeof(Links) == 8 && sizeof(Port) == 8 && sizeof(Junction) == 12);
 static_assert(sizeof(Boundary<float>) == 32 && sizeof(BoundarySample<float>) == 8);
 static_assert(sizeof(LateralSource<float>) == 36 && sizeof(SourceSpan) == 12);
@@ -295,7 +295,8 @@ Result solve_metal(const Case& input, const Options& options, const std::filesys
             const auto cell = input.cells[i];
             const auto state = input.initial[i];
             cells[i] = {as_float(cell.bed), positive_float(cell.width), as_float(cell.side_slope),
-                        positive_float(cell.dx), as_float(cell.manning), positive_float(cell.cfl_dx)};
+                        positive_float(cell.dx), as_float(cell.manning), positive_float(cell.cfl_dx),
+                        as_float(cell.storage_depth), as_float(cell.storage_slope)};
             const float a0 = as_float(state.area);
             states[i] = {a0, as_float(state.discharge)};
             area_errs_in[i] = static_cast<float>(static_cast<double>(a0) - state.area);

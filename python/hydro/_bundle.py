@@ -134,7 +134,10 @@ def schema_spec() -> dict[str, Any]:
         "conventions": {
             "reach_orientation": "Cells are ordered from 'left' (x = 0) to 'right' (x = sum(dx)).",
             "discharge_sign": "Positive discharge flows from 'left' toward 'right'.",
-            "cross_section": "Trapezoidal geometry with bottom width b, side slope z, top width b + 2*z*h, area h*(b + z*h).",
+            "cross_section": (
+                "Active trapezoidal conveyance with bottom width b, side slope z, active area h*(b + z*h), "
+                "plus optional off-channel dead storage z_s * max(0, h - h_s)^2 above storage_depth h_s."
+            ),
             "open_port_rules": {
                 "wet_depth_min_m": DRY_DEPTH,
                 "froude_limit": 1.0,
@@ -163,6 +166,19 @@ def schema_spec() -> dict[str, Any]:
                         "type": "float64",
                         "required": False,
                         "unit": "s/m^(1/3)",
+                        "default": 0.0,
+                        "constraints": ">= 0",
+                    },
+                    "storage_depth": {
+                        "type": "float64",
+                        "required": False,
+                        "unit": "m",
+                        "default": 0.0,
+                        "constraints": ">= 0",
+                    },
+                    "storage_slope": {
+                        "type": "float64",
+                        "required": False,
                         "default": 0.0,
                         "constraints": ">= 0",
                     },

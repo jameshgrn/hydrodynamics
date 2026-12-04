@@ -17,6 +17,7 @@ from ._core import (
     RIGHT_END,
     STAGE_BOUNDARY,
     WALL_BOUNDARY,
+    total_area_from_depth,
 )
 from ._time import coerce_t0_seconds
 
@@ -850,5 +851,11 @@ def warm_start_network(network: Network, *, t0: Any = 0.0) -> None:
 
     for r_idx, (cells, stages, r_qlat) in enumerate(zip(network._cells, reach_stages, reach_qlats)):
         depth = stages - cells["bed"]
-        network._initial[r_idx]["area"] = depth * (cells["width"] + cells["side_slope"] * depth)
+        network._initial[r_idx]["area"] = total_area_from_depth(
+            depth,
+            cells["width"],
+            cells["side_slope"],
+            cells["storage_depth"],
+            cells["storage_slope"],
+        )
         network._initial[r_idx]["discharge"] = _reach_cell_discharges(float(discharges[r_idx]), r_qlat)

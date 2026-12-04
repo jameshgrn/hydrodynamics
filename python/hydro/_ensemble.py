@@ -27,7 +27,9 @@ from ._core import (
     GaugeStation,
     Result,
     Scheme,
+    depth_from_total_area,
     solve,
+    total_area_from_depth,
 )
 from ._tabular import _as_float64_array, _as_str_list, _extract_columns, _row_count
 from ._time import coerce_duration_seconds, format_epoch_iso
@@ -429,6 +431,24 @@ def _unpack_member_result(
                 )
             ),
             location=GaugeLocation(reach=g.reach, distance_m=g.distance_m),
+            storage_depth_m=(
+                float(case.cells["storage_depth"][g.left_cell])
+                if g.right_cell is None
+                else _lerp_scalar(
+                    float(case.cells["storage_depth"][g.left_cell]),
+                    float(case.cells["storage_depth"][g.right_cell]),
+                    g.weight,
+                )
+            ),
+            storage_slope=(
+                float(case.cells["storage_slope"][g.left_cell])
+                if g.right_cell is None
+                else _lerp_scalar(
+                    float(case.cells["storage_slope"][g.left_cell]),
+                    float(case.cells["storage_slope"][g.right_cell]),
+                    g.weight,
+                )
+            ),
         )
         for g in net._gauges
     )
@@ -688,11 +708,13 @@ def sweep_ensemble(
             if w_scale is not None and w_scale != 1.0:
                 old_w = cells_r["width"]
                 side = cells_r["side_slope"]
+                s_depth = cells_r["storage_depth"]
+                s_slope = cells_r["storage_slope"]
                 old_a = init_r["area"]
-                depth = 2.0 * old_a / (old_w + np.sqrt(old_w * old_w + 4.0 * side * old_a))
+                depth = depth_from_total_area(old_a, old_w, side, s_depth, s_slope)
                 new_w = old_w * float(w_scale)
                 cells_r["width"] = new_w
-                init_r["area"] = depth * (new_w + side * depth)
+                init_r["area"] = total_area_from_depth(depth, new_w, side, s_depth, s_slope)
 
         for (r_name, end), (b_idx, kind_id, s_idx) in boundary_index.items():
             b_scale = (
