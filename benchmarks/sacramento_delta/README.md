@@ -58,3 +58,23 @@ Uniform corridor roughness scaling (`0.85×` to `1.55×`) shifts interior stage 
 | Georgiana Slough (`USGS-11447903`) | Blind south split | **0.573** (`0.699` at `0.85×`) | 0.626 | +56.1 / -85.6 | 0.777 (`0.965`) | 0.27 (`0.13`) | -0.27 (`-0.06`) |
 | Sacramento bl Georgiana (`USGS-11447905`) | Blind lower mainstem | 0.684 | 0.698 | **-45.0 / -74.6** (`-39.2` at `1.55×`) | 0.777 (`0.963`) | 0.27 (`0.14`) | -0.26 (`-0.06`) |
 | Sacramento at Rio Vista (`USGS-11455420`) | Stage outlet (tidal prism Q check) | **0.767** (`0.911` at `0.85×`) | 0.510 (`0.713`) | **-3,285 / -1,822** (`-2,313` at `0.85×`) | — (forced) | — | — |
+
+## Stage-Only Batched Metal Ensemble Kalman Inversion (`stage_eki.py`)
+
+`benchmarks/sacramento_delta/stage_eki.py` tests whether **water-surface elevation (`WSE`) observations alone** — with **zero** ADCP or rating-curve discharge data — can invert submerged macro-edge conductances across the `14` topological macro-edges (`28` parameters, `48` ensemble members per single-dispatch Metal launch, `~32 s`/step on M3 Max):
+
+1. **Orthogonal scene-mean + spatial head-drop decomposition**: Separates common-mode pass/scene WSE $\bar{\eta}(t)$ (absorbing `~10 cm` SWOT cross-track roll bias) from inter-gauge differential head drops $\eta_g(t) - \bar{\eta}(t)$ (`~3.5 cm` relative precision) that drive distributary flow partitioning.
+2. **Morozov discrepancy stopping vs. Kirchhoff nullspace**: Stopping when interior WSE RMSE crosses the `9.8 cm` structural/boundary floor (`Iteration 2`, `WSE RMSE = 8.6 cm`) cuts **blind** 4-branch discharge MAE nearly in half (`7.78 -> 4.36` percentage points), whereas over-iterating (`Iteration 3`) stalls in WSE (`8.6 cm`) and rebounds to `6.60 pp` along the unobservable parallel-branch Kirchhoff nullspace below Walnut Grove (`Georgiana` vs. `Lower Sacramento`).
+
+```sh
+uv run python benchmarks/sacramento_delta/stage_eki.py --backend metal
+```
+
+| Blind Discharge Station (`100%` withheld $Q$) | Zero-ADCP Prior $Q$ NSE | SWOT 5-Pass WSE EKI (`25` noisy pts) $Q$ NSE | Stage-Only Morozov EKI $Q$ NSE (`KGE`, `RMSE`) | Four-Branch Split (`Obs` / `Prior` / `Stage EKI`) |
+| --- | ---: | ---: | ---: | ---: |
+| Sutter Slough (`USGS-11447830`) | -0.113 | +0.212 | **+0.670** (`0.618`, `84.0 m³/s`) | 21.8% / 31.2% / **26.6%** |
+| Steamboat Slough (`USGS-11447850`) | +0.553 | +0.620 | **+0.979** (`0.920`, `22.0 m³/s`) | 21.8% / 27.9% / **22.5%** |
+| Sacramento ab DCC (`USGS-11447890`) | +0.679 | +0.767 | **+0.972** (`0.922`, `60.1 m³/s`) | — (upstream of south split) |
+| Georgiana Slough (`USGS-11447903`) | +0.606 | **+0.809** | **+0.748** (`0.709`, `53.6 m³/s`) | 17.4% / 13.1% / **20.6%** |
+| Sacramento bl Georgiana (`USGS-11447905`) | +0.655 | +0.716 | **+0.801** (`0.748`, `117.6 m³/s`) | 39.0% / 27.8% / **30.3%** |
+| Rio Vista outlet (`USGS-11455420`) | +0.749 | +0.729 | **+0.742** (`1,359 m³/s`) | **4-Way MAE: `7.78` → `6.74` → `4.36 pp`** |
