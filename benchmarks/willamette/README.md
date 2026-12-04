@@ -49,13 +49,15 @@ The ~10% negative discharge bias across the three mainstem holdouts matches the 
 
 1. **SWORD v17c co-quantile geometry**: Matches 117 mainstem/Santiam `COMID`s to SWORD v17c (`subnetwork_id = 7000015`), preserving SWOT-measured bank flaring $z_{\text{SWOT}} = (W_{90} - W_{10}) / (2 \Delta\eta_{90-10})$ and reliability flags (`slope_obs_reliable`), with global Moody & Troutman ($W_{\text{bf}} = 2.6 Q_{\text{bf}}^{0.5}$) width priors on sub-50 m tributaries.
 2. **Graph-Laplacian resistance regularization + BASED v2**: Smooths $\log(R_\eta / L) = \log(S / Q_{\text{bf}})$ across the 154-COMID graph weighted by SWOT slope reliability, predicts bankfull hydraulic depth $\bar{d}_{\text{bf}}$ via BASED v2 (strictly excluding holdouts from the regional $Q_{\text{bf}}(A_d)$ fit), and maps regularized $R_\eta$ algebraically into $\kappa = g_{\text{bf}} \sqrt{(R_\eta / L) / Q_{\text{bf}}}$.
+3. **Compound meander-belt dead storage (`storage_depth`, `storage_slope`)**: Above incipient overbank spill depth $h(Q_{\text{spill}})$ ($Q_{\text{spill}} = \sqrt{Q_{90} Q_{\text{bf}}}$), unconfined alluvial valley reaches ($S_{\text{bed}} > 6 \times 10^{-5}$, $Q_{\text{ma}} \ge 150\text{ m}^3/\text{s}$, automatically suppressed in the impounded Newberg Pool trough) activate off-channel continuity storage scaled to the Williams (1986) empirical meander-belt width $W_{\text{belt}} = 4.3 \, W_{90}^{1.12}$. Separating total continuity area from active momentum conveyance attenuates downstream flood peaks (`2,970` vs. `2,832 m³/s` observed at Salem) and flips simulated flood-wave excess kurtosis from a leptokurtic spike (`+1.04`) to a platykurtic dome (`-0.05` vs. `-0.60` observed).
 
 ```sh
 uv run python benchmarks/willamette/sword_prior.py --stage-priors --backend metal
 ```
 
-| Station | Discharge NSE (SWORD vs. ADCP) | Discharge KGE (SWORD vs. ADCP) | Absolute NAVD88 Stage NSE (SWORD vs. ADCP) | Stage wave RMSE (m) | NAVD88 offset (m) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Corvallis (`USGS-14171600`) | 0.879 vs. 0.909 | 0.895 vs. 0.896 | 0.888 vs. 0.897 | 0.34 | -0.12 |
-| Albany (`USGS-14174000`) | 0.880 vs. 0.907 | 0.889 vs. 0.890 | **0.778** vs. 0.721 | 0.30 | +0.50 |
-| Salem (`USGS-14191000`) | 0.886 vs. 0.903 | 0.886 vs. 0.896 | **0.926** vs. 0.524 | 0.31 | -0.11 |
+| Station | Discharge NSE (SWORD vs. ADCP) | Discharge KGE (SWORD vs. ADCP) | Discharge RMSE ($\text{m}^3/\text{s}$, SWORD vs. ADCP) | Absolute NAVD88 Stage NSE (SWORD vs. ADCP) | Stage wave RMSE (m) | NAVD88 offset (m) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Corvallis (`USGS-14171600`) | 0.907 vs. 0.909 | **0.901** vs. 0.896 | 99.5 vs. 98.5 | **0.903** vs. 0.897 | 0.32 | -0.12 |
+| Albany (`USGS-14174000`) | 0.901 vs. 0.907 | **0.894** vs. 0.890 | 115.3 vs. 112.0 | **0.787** vs. 0.721 | 0.28 | +0.50 |
+| Salem (`USGS-14191000`) | **0.929** vs. 0.903 | **0.922** vs. 0.896 | **180.6** vs. 210.8 | **0.938** vs. 0.524 | **0.28** | -0.10 |
+| Newberg (`USGS-14197900`, Q check) | **0.852** vs. 0.785 | **0.849** vs. 0.835 | **300.6** vs. 362.6 | — (forced) | — | — |

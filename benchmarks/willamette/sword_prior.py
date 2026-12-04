@@ -11,7 +11,9 @@ a purely remote-sensing / regional-prior parameterization built on the
   3. Reliability-weighted graph-Laplacian log-resistance regularization across the
      154-COMID network (`r_bf = R_eta / L = S / Q_bf`), bridging backwater pools
      (Newberg Pool) and noisy DEM steps without manual window tuning.
-  4. Exact algebraic conversion `kappa = g_bf * sqrt((R_eta / L) / Q_bf)` into
+  4. Exact algebraic conversion `kappa = g_bf * sqrt((R_eta / L) / Q_bf)` and
+     compound off-channel meander-belt dead storage (`storage_depth`, `storage_slope`
+     from Williams 1986 `W_belt = 4.3 * W_90^1.12` above SWOT bar-crest stage) into
      `hydro.Network.from_hydrography`, evaluated blind at Corvallis, Albany, and Salem
      head-to-head against the in-situ USGS-ADCP-parameterized run.
 """
@@ -68,6 +70,33 @@ from benchmarks.willamette.replay import (  # noqa: E402 -- reuse shared gauge &
 )
 
 HOLDOUT_SITE_NOS: frozenset[str] = frozenset(sid.replace("USGS-", "") for sid in HOLDOUT_IDS)
+
+
+def _excess_kurtosis(values: np.ndarray) -> float:
+    centered = values - np.mean(values)
+    var = float(np.mean(centered * centered))
+    return float(np.mean(centered**4) / (var * var) - 3.0) if var > 0.0 else 0.0
+
+
+def _normal_depth_trapezoid(
+    q_m3s: np.ndarray,
+    w0_m: np.ndarray,
+    z_slope: np.ndarray,
+    kappa: np.ndarray,
+    s_bed: np.ndarray,
+) -> np.ndarray:
+    """Solve exact Manning normal depth for a trapezoidal channel via vectorized bisection."""
+    lo = np.full_like(q_m3s, 0.05, dtype=np.float64)
+    hi = np.full_like(q_m3s, 25.0, dtype=np.float64)
+    rhs = q_m3s * kappa / np.sqrt(s_bed)
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        area = mid * (w0_m + z_slope * mid)
+        perim = w0_m + 2.0 * mid * np.sqrt(1.0 + z_slope * z_slope)
+        conveyance = area * ((area / perim) ** (2.0 / 3.0))
+        lo = np.where(conveyance < rhs, mid, lo)
+        hi = np.where(conveyance >= rhs, mid, hi)
+    return 0.5 * (lo + hi)
 
 
 def _eval_based_v2(model_json: dict[str, Any], q_m3s: np.ndarray, w_m: np.ndarray, s_mm: np.ndarray) -> np.ndarray:
@@ -367,6 +396,22 @@ def build_sword_prior_case(
         inc_dlow[u] = max(inc_dlow[u], float(d_low[i]))
         inc_dlow[v] = max(inc_dlow[v], float(d_low[i]))
     node_bed = {n: node_wse[n] - inc_dlow[n] for n in node_wse}
+    up_bed_arr = np.array([node_bed[int(u)] for u in u_nodes], dtype=np.float64)
+    dn_bed_arr = np.array([node_bed[int(v)] for v in v_nodes], dtype=np.float64)
+    len_arr = gdf_nhd.geometry.length.to_numpy(dtype=np.float64)
+    s_bed_arr = np.maximum((up_bed_arr - dn_bed_arr) / np.maximum(len_arr, 1.0), 2.0e-5)
+
+    # Compound off-channel dead storage above incipient overbank spill depth h(Q_spill),
+    # where Q_spill = sqrt(Q_90 * Q_bf) is the log-space midpoint between SWOT 90th-percentile
+    # in-channel flow and BASED 2-yr bankfull flood, and W_belt = 4.3 * W_90^1.12 (Williams 1986,
+    # J. Hydrol. 88:79-106) sets unconfined alluvial meander-belt width above Newberg Pool.
+    q_spill = np.sqrt(q90_est * qbf_arr)
+    h_spill = _normal_depth_trapezoid(q_spill, w0_arr, z_arr, 1.25 * kappa_prior, s_bed_arr)
+    storage_depth_arr = h_spill
+    w_spill = w0_arr + 2.0 * z_arr * h_spill
+    unconfined = np.clip((s_bed_arr - 6.0e-5) / 1.5e-4, 0.0, 1.0) * (qma_arr >= 150.0).astype(np.float64)
+    w_belt = 4.3 * (w90_arr**1.12)
+    storage_slope_arr = unconfined * np.maximum(0.0, (w_belt - w_spill) / (2.0 * np.maximum(0.5 * h_spill, 2.0)))
 
     reaches_gdf = gpd.GeoDataFrame(
         {
@@ -376,18 +421,19 @@ def build_sword_prior_case(
             "qe_ma_m3s": qma_arr,
             "from_node": u_nodes,
             "to_node": v_nodes,
-            "up_bed": [node_bed[int(u)] for u in u_nodes],
-            "dn_bed": [node_bed[int(v)] for v in v_nodes],
+            "up_bed": up_bed_arr,
+            "dn_bed": dn_bed_arr,
             "width": w0_arr,
             "side_slope": z_arr,
             "manning": kappa_prior,
-            "resistance_head_s_m2": r_bf_reg * gdf_nhd.geometry.length.to_numpy(),
+            "storage_depth": storage_depth_arr,
+            "storage_slope": storage_slope_arr,
+            "resistance_head_s_m2": r_bf_reg * len_arr,
             "geometry": gdf_nhd.geometry,
         },
         crs="EPSG:32610",
     )
-    dz_arr = np.abs(reaches_gdf["up_bed"].to_numpy() - reaches_gdf["dn_bed"].to_numpy())
-    len_arr = reaches_gdf.geometry.length.to_numpy()
+    dz_arr = np.abs(up_bed_arr - dn_bed_arr)
     reaches_gdf["cells"] = np.maximum(1, np.maximum(np.ceil(len_arr / 400.0), np.ceil(dz_arr / 0.40)).astype(int))
 
     b_rows: list[dict[str, Any]] = []
@@ -434,6 +480,8 @@ def build_sword_prior_case(
         "laplacian_smoothness": smoothness,
         "kappa_mainstem_median": float(np.median(kappa_prior[totda_arr >= 1500.0])),
         "kappa_tributary_median": float(np.median(kappa_prior[totda_arr < 1500.0])),
+        "storage_depth_mainstem_median_m": float(np.median(storage_depth_arr[totda_arr >= 1500.0])),
+        "storage_slope_mainstem_median": float(np.median(storage_slope_arr[totda_arr >= 1500.0])),
     }
     return net, reaches_gdf, all_gauge_points, grid, obs_q, obs_wse, prior_meta
 
@@ -456,26 +504,27 @@ def render_head_to_head_figure(
     plt.rcParams.update(
         {
             "font.family": "sans-serif",
-            "font.sans-serif": ["DejaVu Sans", "Arial", "Helvetica"],
+            "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans"],
             "font.size": 8.5,
-            "axes.titlesize": 9.5,
+            "axes.titlesize": 9.0,
             "axes.labelsize": 8.5,
+            "axes.linewidth": 0.8,
             "xtick.labelsize": 7.5,
             "ytick.labelsize": 7.5,
         }
     )
 
-    fig = plt.figure(figsize=(14.0, 7.9), dpi=300)
+    fig = plt.figure(figsize=(14.0, 7.8), dpi=300)
     gs = fig.add_gridspec(
         3,
         3,
         width_ratios=[1.14, 1.36, 1.36],
         wspace=0.28,
-        hspace=0.30,
+        hspace=0.32,
         left=0.055,
         right=0.985,
-        top=0.850,
-        bottom=0.085,
+        top=0.905,
+        bottom=0.080,
     )
     ax_map = fig.add_subplot(gs[:, 0])
 
@@ -569,14 +618,15 @@ def render_head_to_head_figure(
     ax_map.plot([sb_x1 - 20.0, sb_x1], [sb_y0, sb_y0], color="#1f2428", lw=2.2, zorder=8)
     ax_map.text(sb_x1 - 10.0, sb_y0 + 1.8, "20 km", ha="center", va="bottom", fontsize=7.5, color="#1f2428")
 
-    ax_map.set_title("A. SWORD + rivercircuits prior conductance", loc="left", fontweight="bold", pad=8)
+    ax_map.set_title("a   SWORD + rivercircuits prior conductance", loc="left", fontweight="bold", pad=8)
     ax_map.set_xlabel("UTM Zone 10N Easting (km)")
     ax_map.set_ylabel("UTM Zone 10N Northing (km)")
     ax_map.grid(True, color="#eaeef2", linewidth=0.6, zorder=0)
     ax_map.spines["top"].set_visible(False)
     ax_map.spines["right"].set_visible(False)
 
-    panel_pairs = (("B", "C"), ("D", "E"), ("F", "G"))
+    grid_ns = pd.DatetimeIndex(pd.to_datetime(grid, utc=True)).as_unit("ns")
+    panel_pairs = (("b", "c"), ("d", "e"), ("f", "g"))
     legend_handles = []
     legend_labels = []
     for row_idx, (sid, site_title) in enumerate(HOLDOUT_GAUGES):
@@ -584,9 +634,10 @@ def render_head_to_head_figure(
         ax_q = fig.add_subplot(gs[row_idx, 1])
         ax_h = fig.add_subplot(gs[row_idx, 2])
 
-        sub_sw = df_sword_ens[df_sword_ens["gauge"] == sid]
-        piv_q_sw = sub_sw.pivot(index="timestamp", columns="run_id", values="discharge_m3_s").reindex(grid)
-        piv_h_sw = sub_sw.pivot(index="timestamp", columns="run_id", values="stage_m").reindex(grid)
+        sub_sw = df_sword_ens[df_sword_ens["gauge"] == sid].copy()
+        sub_sw["timestamp"] = pd.to_datetime(sub_sw["timestamp"], utc=True).dt.as_unit("ns")
+        piv_q_sw = sub_sw.pivot(index="timestamp", columns="run_id", values="discharge_m3_s").reindex(grid_ns)
+        piv_h_sw = sub_sw.pivot(index="timestamp", columns="run_id", values="stage_m").reindex(grid_ns)
 
         q_min = piv_q_sw.min(axis=1).to_numpy()
         q_max = piv_q_sw.max(axis=1).to_numpy()
@@ -638,7 +689,7 @@ def render_head_to_head_figure(
             fontsize=7.0,
             bbox={"boxstyle": "round,pad=0.22", "facecolor": "white", "edgecolor": "#d0d7de", "alpha": 0.92},
         )
-        ax_q.set_title(f"{let_q}. {site_title} ({sid}) — Discharge", loc="left", fontweight="bold")
+        ax_q.set_title(f"{let_q}   {site_title} ({sid}) — Discharge", loc="left", fontweight="bold")
         ax_q.set_ylabel("Discharge (m³/s)")
         ax_q.grid(True, color="#eaeef2", linewidth=0.6)
         ax_q.spines["top"].set_visible(False)
@@ -677,7 +728,7 @@ def render_head_to_head_figure(
             fontsize=7.0,
             bbox={"boxstyle": "round,pad=0.22", "facecolor": "white", "edgecolor": "#d0d7de", "alpha": 0.92},
         )
-        ax_h.set_title(f"{let_h}. {site_title} ({sid}) — Stage", loc="left", fontweight="bold")
+        ax_h.set_title(f"{let_h}   {site_title} ({sid}) — Stage", loc="left", fontweight="bold")
         ax_h.set_ylabel("WSE (m NAVD88)")
         ax_h.grid(True, color="#eaeef2", linewidth=0.6)
         ax_h.spines["top"].set_visible(False)
@@ -687,8 +738,8 @@ def render_head_to_head_figure(
             legend_handles = [p_obs, p_sw_q, p_band]
             legend_labels = [
                 "USGS 15-min observed",
-                r"Zero-ADCP SWORD + rivercircuits prior ($1.25\times\,R_\eta$)",
-                r"SWORD prior ensemble ($0.85\text{–}1.55\times\,R_\eta$)",
+                r"Zero-ADCP SWORD + rivercircuits prior ($1.25\times\,\kappa$)",
+                r"SWORD prior ensemble ($0.85\text{–}1.55\times\,\kappa$)",
             ]
             if p_adcp_q is not None:
                 legend_handles.append(p_adcp_q)
@@ -704,22 +755,15 @@ def render_head_to_head_figure(
         legend_handles,
         legend_labels,
         loc="upper center",
-        bbox_to_anchor=(0.51, 0.928),
+        bbox_to_anchor=(0.52, 0.972),
         ncol=len(legend_handles),
-        columnspacing=1.2,
-        frameon=True,
-        facecolor="white",
-        edgecolor="#d0d7de",
-        fontsize=7.5,
-    )
-    fig.suptitle(
-        "Zero-ADCP Satellite Resistance Prior (SWORD v17c + rivercircuits + BASED) vs. In-Situ USGS ADCP",
-        fontsize=11.3,
-        fontweight="bold",
-        y=0.972,
+        columnspacing=1.3,
+        frameon=False,
+        fontsize=7.8,
     )
     figure_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(figure_path, dpi=300)
+    fig.savefig(figure_path.with_suffix(".pdf"))
     plt.close(fig)
 
 
@@ -778,9 +822,15 @@ def run_sword_benchmark(
             sub = sub_r[sub_r["gauge"] == sid].sort_values("timestamp")
             sim_q = sub["discharge_m3_s"].to_numpy(dtype=np.float64)
             sim_h = sub["stage_m"].to_numpy(dtype=np.float64)
+            q_m = compute_metrics(obs_q[sid], sim_q, grid)
+            q_m["kurtosis_obs"] = _excess_kurtosis(obs_q[sid])
+            q_m["kurtosis_sim"] = _excess_kurtosis(sim_q)
+            h_m = compute_metrics(obs_wse[sid], sim_h, grid)
+            h_m["kurtosis_obs"] = _excess_kurtosis(obs_wse[sid])
+            h_m["kurtosis_sim"] = _excess_kurtosis(sim_h)
             run_metrics[sid] = {
-                "discharge": compute_metrics(obs_q[sid], sim_q, grid),
-                "stage": compute_metrics(obs_wse[sid], sim_h, grid),
+                "discharge": q_m,
+                "stage": h_m,
             }
         all_metrics[run_id] = run_metrics
 
