@@ -78,3 +78,23 @@ uv run python benchmarks/sacramento_delta/stage_eki.py --backend metal
 | Georgiana Slough (`USGS-11447903`) | +0.481 | +0.479 | **+0.988** (`0.975`, `11.9 m³/s`) | 17.4% / 12.2% / **17.3%** |
 | Sacramento bl Georgiana (`USGS-11447905`) | +0.872 | **+0.972** | **+0.948** (`0.885`, `60.0 m³/s`) | 39.0% / 32.0% / **34.3%** |
 | Rio Vista outlet (`USGS-11455420`) | **+0.874** | +0.855 | **+0.846** (`1,049 m³/s`) | **4-Way MAE: `6.16` → `4.48` → `2.43 pp`** |
+
+## Gauge-Blind Real SWOT `RiverSP` Node Swath EKI (`real_swot_eki.py`)
+
+`benchmarks/sacramento_delta/real_swot_eki.py` tests completely **interior-gauge-blind** inversion (`0%` of interior `WSE` gauges and `0%` of interior `Q` gauges used) by assimilating **only** real Collection-D SWOT `L2_HR_RiverSP_Node` satellite swaths (`DOI: 10.5067/SWOT-RIVERSP-D`, staged via River run `sacramento-riversp-20261204-01`, SLURM job `8789`, `duckdb v1.4.2 68d7555f68`, output SHA-256 `f7020a28...16749`; raw-to-Parquet granule manifest `NOT FOUND` per River archive provenance rules) across the 17-day `2025-01-28` to `2025-02-14` UTC window (`Cycles 27–28, Passes 580, 011, 274, 289`):
+
+1. **Cookbook `p_width >= 80 m` layover floor + `10–60 km` cross-track band + zero-ADCP levee-polder guard**: Filters `4,652` event Node rows (`CRID` deduplicated on `(node_id, cycle, pass)`) to `2,450` cookbook-screened rows (eliminating `+55 cm` levee/canopy layover on `48–54 m` Sutter Slough and `> 60 km` outer-swath roll curl), then rejects winter-flooded `-2` to `-4 m` subsided Staten/Tyler Island peat polders via `wmadata:nhdarea` channel-polygon containment (`<= 20 m`, `0.50 <= width / p_width <= 1.65`) and topology-locked `reach_id -> COMID` snapping (`60` `2.5 km` super-observations across `23` spatial bins, within-bin median `MAD = 3.3–7.6 cm`).
+2. **Planar KaRIn `(bias, xtrk_roll_slope)` orthogonal projection + indirect `< 80 m` branch identifiability**: Projecting out `span{1, xtrk}` per pass removes pass-wide datum offsets and cross-track KaRIn roll ramps without interior gauges. Measuring the flatter dredged mainstem `Sacramento` flood profile (`Freeport → Walnut Grove → Rio Vista`) constrains sub-80 m `Sutter` (`48 m`) and `Georgiana` (`57 m`) by bifurcation mass/head conservation despite zero SWOT nodes inside either narrow chute.
+
+```sh
+uv run python benchmarks/sacramento_delta/real_swot_eki.py --backend metal
+```
+
+| Withheld Interior Station (`0%` $Q$ & `0%` $WSE$ used) | Zero-ADCP Prior $Q$ NSE | Real SWOT 2-Pass (`Feb 3`) $Q$ NSE | Real SWOT 4-Pass (`Feb 3+13`) $Q$ NSE (`RMSE`) | Blind `NAVD88` Stage NSE (`Prior` → `4-Pass`) | Four-Branch Split (`Obs` / `Prior` / `4-Pass SWOT`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Sutter Slough (`USGS-11447830`, `< 80 m`) | +0.240 | +0.308 | **+0.901** (`45.8 m³/s`) | 0.992 → 0.968 | 21.8% / 29.0% / **23.8%** |
+| Steamboat Slough (`USGS-11447850`) | +0.680 | **+0.733** | +0.572 (`99.4 m³/s`) | 0.978 → 0.976 (`Wave RMSE 8.5 cm`) | 21.8% / 26.8% / **27.7%** |
+| Sacramento ab DCC (`USGS-11447890`) | +0.800 | +0.835 | **+0.933** (`92.9 m³/s`) | 0.964 → **0.984** (`bias +0.2 cm`) | — (upstream of south split) |
+| Georgiana Slough (`USGS-11447903`, `< 80 m`) | +0.453 | +0.442 | **+0.659** (`62.0 m³/s`) | 0.948 → **0.980** (`bias +0.2 cm`) | 17.4% / 12.1% / **13.1%** |
+| Sacramento bl Georgiana (`USGS-11447905`) | +0.867 | +0.905 | **+0.969** (`45.9 m³/s`) | 0.947 → **0.979** (`bias +0.3 cm`) | 39.0% / 32.0% / **35.4%** |
+| Rio Vista outlet (`USGS-11455420`) | **+0.873** | +0.864 | **+0.855** (`1,017 m³/s`) | **5-Gauge Blind WSE: `15.6` → `13.9 cm`** | **4-Way MAE: `6.15` → `5.70` → `3.96 pp`** |

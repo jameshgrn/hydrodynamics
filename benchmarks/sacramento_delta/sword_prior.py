@@ -270,8 +270,17 @@ def _require_cache(cache_dir: Path) -> None:
         )
 
 
-def _load_series_15min(cache_dir: Path, site_id: str, pcode: str, grid: pd.DatetimeIndex) -> np.ndarray:
+def _load_series_15min(
+    cache_dir: Path,
+    site_id: str,
+    pcode: str,
+    grid: pd.DatetimeIndex,
+    *,
+    extra_dir: Path | None = None,
+) -> np.ndarray:
     files = sorted(cache_dir.glob(f"cont_{site_id}_{pcode}_p*.json"))
+    if extra_dir is not None and extra_dir.exists():
+        files = [*files, *sorted(extra_dir.glob(f"cont_{site_id}_{pcode}_p*.json"))]
     if not files:
         raise FileNotFoundError(f"Missing cached continuous series for {site_id} ({pcode}) in {cache_dir}")
     times: list[pd.Timestamp] = []
@@ -524,6 +533,10 @@ def _extract_dead_end_shunt_components(
 
 def build_sacramento_delta_case(
     cache_dir: Path,
+    *,
+    window_end: str = WINDOW_END,
+    extra_series_dir: Path | None = None,
+    extra_gauges: gpd.GeoDataFrame | None = None,
 ) -> tuple[
     hydro.Network,
     gpd.GeoDataFrame,
@@ -541,19 +554,25 @@ def build_sacramento_delta_case(
         str(f["id"]): f
         for f in json.loads((cache_dir / "monitoring_locations.json").read_text(encoding="utf-8"))["features"]
     }
-    grid = pd.date_range(WINDOW_START, WINDOW_END, freq="15min")
+    grid = pd.date_range(WINDOW_START, window_end, freq="15min")
 
     # Load 15-minute USGS boundary and holdout series
     obs_q: dict[str, np.ndarray] = {}
     obs_wse: dict[str, np.ndarray] = {}
-    obs_q[INFLOW_GAUGE[0]] = _load_series_15min(cache_dir, INFLOW_GAUGE[0], "00060", grid) * CFS
-    obs_q[GATE_CHECK_GAUGE[0]] = _load_series_15min(cache_dir, GATE_CHECK_GAUGE[0], "00060", grid) * CFS
-    obs_q["USGS-11455420"] = _load_series_15min(cache_dir, "USGS-11455420", "00060", grid) * CFS
+    obs_q[INFLOW_GAUGE[0]] = (
+        _load_series_15min(cache_dir, INFLOW_GAUGE[0], "00060", grid, extra_dir=extra_series_dir) * CFS
+    )
+    obs_q[GATE_CHECK_GAUGE[0]] = (
+        _load_series_15min(cache_dir, GATE_CHECK_GAUGE[0], "00060", grid, extra_dir=extra_series_dir) * CFS
+    )
+    obs_q["USGS-11455420"] = (
+        _load_series_15min(cache_dir, "USGS-11455420", "00060", grid, extra_dir=extra_series_dir) * CFS
+    )
     for sid, _, pcode in STAGE_BOUNDARY_GAUGES:
-        obs_wse[sid] = _load_series_15min(cache_dir, sid, pcode, grid) * FT
+        obs_wse[sid] = _load_series_15min(cache_dir, sid, pcode, grid, extra_dir=extra_series_dir) * FT
     for sid in HOLDOUT_IDS:
-        obs_q[sid] = _load_series_15min(cache_dir, sid, "00060", grid) * CFS
-        obs_wse[sid] = _load_series_15min(cache_dir, sid, "00065", grid) * FT
+        obs_q[sid] = _load_series_15min(cache_dir, sid, "00060", grid, extra_dir=extra_series_dir) * CFS
+        obs_wse[sid] = _load_series_15min(cache_dir, sid, "00065", grid, extra_dir=extra_series_dir) * FT
 
     # Verify Delta Cross Channel gates are closed over the entire window
     max_dcc_q = float(np.max(np.abs(obs_q[GATE_CHECK_GAUGE[0]])))
@@ -1047,6 +1066,11 @@ def build_sacramento_delta_case(
     eval_gauges_gdf = gauge_pts_gdf[gauge_pts_gdf["name"].isin((*HOLDOUT_IDS, "USGS-11455420"))][
         ["name", "geometry"]
     ].reset_index(drop=True)
+    if extra_gauges is not None and not extra_gauges.empty:
+        eval_gauges_gdf = gpd.GeoDataFrame(
+            pd.concat([eval_gauges_gdf, extra_gauges[["name", "geometry"]]], ignore_index=True),
+            crs="EPSG:32610",
+        )
 
     net = hydro.Network.from_hydrography(
         reaches_gdf,
