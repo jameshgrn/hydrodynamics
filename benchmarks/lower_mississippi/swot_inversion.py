@@ -199,42 +199,6 @@ def build_realization(
     return net
 
 
-def es_mda_step(
-    u_ens: np.ndarray,
-    y_pred: np.ndarray,
-    y_obs: np.ndarray,
-    obs_sigma: float,
-    alpha: float,
-    rng: np.random.Generator,
-) -> np.ndarray:
-    """Perform one subspace-regularized ES-MDA Kalman update."""
-    n_par, n_ens = u_ens.shape
-    n_obs = y_obs.shape[0]
-    u_mean = np.mean(u_ens, axis=1, keepdims=True)
-    y_mean = np.mean(y_pred, axis=1, keepdims=True)
-    du = (u_ens - u_mean) / np.sqrt(n_ens - 1.0)
-    dy = (y_pred - y_mean) / np.sqrt(n_ens - 1.0)
-
-    # Perturbed SWOT observations with inflated covariance alpha * R
-    y_pert = y_obs[:, None] + np.sqrt(alpha) * obs_sigma * rng.standard_normal((n_obs, n_ens))
-    innov = y_pert - y_pred
-
-    # SVD of scaled observation anomalies dy / sqrt(alpha * sigma^2) for numerical stability
-    s_scale = np.sqrt(alpha) * obs_sigma
-    dy_scaled = dy / s_scale
-    u_svd, sing, _ = np.linalg.svd(dy_scaled, full_matrices=False)
-    # Retain dominant singular modes (Emerick & Reynolds subspace regularization)
-    keep = sing > 0.02 * sing[0]
-    u_k = u_svd[:, keep]
-    s_k = sing[keep]
-    # (dy dy^T + alpha R)^-1 innov = (1 / s_scale) * U_k diag(1 / (s_k^2 + 1)) U_k^T (innov / s_scale)
-    proj = u_k.T @ (innov / s_scale)
-    weighted = u_k @ (proj / (s_k[:, None] ** 2 + 1.0))
-    gain_applied = dy_scaled.T @ weighted
-    assert du.shape == (n_par, n_ens)
-    return u_ens + du @ gain_applied
-
-
 def render_figure(
     out_png: Path,
     out_pdf: Path,
@@ -596,7 +560,7 @@ def main() -> None:
         )
 
         if step < n_rounds:
-            u_ens = es_mda_step(u_ens, y_pred, y_obs, args.noise_m, alpha, rng)
+            u_ens = hydro.eki_update(u_ens, y_pred, y_obs, args.noise_m, alpha=alpha, svd_tol=0.02, rng=rng)
 
     assert prior_stage_passes is not None and post_stage_passes is not None
     args.out_dir.mkdir(parents=True, exist_ok=True)

@@ -56,8 +56,6 @@ from hydro._core import depth_from_total_area, total_area_from_depth  # noqa: E4
 from benchmarks.sacramento_delta.stage_eki import (  # noqa: E402
     EVAL_Q_IDS,
     PART_IDS,
-    decompose_macro_edges,
-    subspace_eki_update,
 )
 from benchmarks.sacramento_delta.sword_prior import (  # noqa: E402
     HOLDOUT_IDS,
@@ -312,18 +310,6 @@ def screen_and_bin_real_swot_nodes(
     return agg, swot_gauges_gdf, pts_snapped, pts_polder_rejected, cascade
 
 
-def _planar_pass_basis(xtrk_km: np.ndarray) -> np.ndarray:
-    """Construct orthonormal 1D or 2D basis spanning pass bias + cross-track KaRIn roll slope."""
-    n_b = len(xtrk_km)
-    xt_c = (xtrk_km - float(np.mean(xtrk_km))) / 10.0
-    if n_b >= 4 and float(np.std(xt_c)) > 1e-3:
-        b_mat = np.column_stack([np.ones(n_b, dtype=np.float64), xt_c])
-    else:
-        b_mat = np.ones((n_b, 1), dtype=np.float64)
-    q_pl, _ = np.linalg.qr(b_mat)
-    return q_pl
-
-
 def irregular_swot_swath_eki_update(
     u_ens: np.ndarray,
     agg_passes: pd.DataFrame,
@@ -343,13 +329,10 @@ def irregular_swot_swath_eki_update(
     if u_ens.shape[1] != n_j:
         raise ValueError(f"u_ens column count ({u_ens.shape[1]}) must match len(results) ({n_j})")
 
-    y_planar_list: list[np.ndarray] = []
-    g_planar_list: list[np.ndarray] = []
-    sig_planar_list: list[np.ndarray] = []
-
-    y_orth_list: list[np.ndarray] = []
-    g_orth_list: list[np.ndarray] = []
-    sig_orth_list: list[np.ndarray] = []
+    g_parts: list[np.ndarray] = []
+    y_parts: list[np.ndarray] = []
+    sig_parts: list[np.ndarray] = []
+    orth_masks: list[np.ndarray] = []
 
     for _, grp in agg_passes.groupby(["cycle", "pass"], sort=False):
         if len(grp) < 3:
@@ -360,80 +343,38 @@ def irregular_swot_swath_eki_update(
 
         sim_p = np.column_stack([r.stage[ti, bin_indices] for r in results])  # (M_p, N_j)
         obs_navd_equiv = grp["wse_egm08_m"].to_numpy(dtype=np.float64) + port_geoid_offset_m
-        xtrk_km = (
-            grp["xtrk_km"].to_numpy(dtype=np.float64)
-            if "xtrk_km" in grp.columns
-            else np.zeros(len(grp), dtype=np.float64)
-        )
-
-        q_pl = _planar_pass_basis(xtrk_km)  # (M_p, d_pl), d_pl in {1, 2}
-        y_pl = q_pl.T @ obs_navd_equiv
-        g_pl = q_pl.T @ sim_p
-        scale_m = float(np.sqrt(len(grp)))
-        sig_pl = (
-            np.array([sigma_planar_bias * scale_m, sigma_planar_roll * scale_m], dtype=np.float64)
-            if q_pl.shape[1] == 2
-            else np.array([sigma_planar_bias * scale_m], dtype=np.float64)
-        )
-
-        # Roll-free, datum-free longitudinal curvature & cross-branch differential WSE
-        obs_orth = obs_navd_equiv - q_pl @ y_pl
-        sim_orth = sim_p - q_pl @ g_pl
+        xtrk_m = grp["xtrk_km"].to_numpy(dtype=np.float64) * 1000.0 if "xtrk_km" in grp.columns else None
 
         mad_p = np.maximum(grp["wse_mad_m"].to_numpy(dtype=np.float64), 0.040)
         n_nodes_p = np.maximum(grp["n_nodes"].to_numpy(dtype=np.float64), 2.0)
         sig_orth = np.sqrt(sigma_structural_bin**2 + (mad_p / np.sqrt(n_nodes_p)) ** 2)
 
-        y_planar_list.append(y_pl)
-        g_planar_list.append(g_pl)
-        sig_planar_list.append(sig_pl)
+        gp, yp, sp, orth_slice = hydro.project_swath_observations(
+            sim_p,
+            obs_navd_equiv,
+            sig_orth,
+            xtrk_m=xtrk_m,
+            sigma_bias=sigma_planar_bias,
+            sigma_roll_per_10km=sigma_planar_roll,
+        )
+        mask = np.zeros(len(yp), dtype=bool)
+        mask[orth_slice] = True
+        g_parts.append(gp)
+        y_parts.append(yp)
+        sig_parts.append(sp)
+        orth_masks.append(mask)
 
-        y_orth_list.append(obs_orth)
-        g_orth_list.append(sim_orth)
-        sig_orth_list.append(sig_orth)
+    g_mat = np.vstack(g_parts)
+    y_vec = np.concatenate(y_parts)
+    sig_vec = np.concatenate(sig_parts)
+    orth_mask = np.concatenate(orth_masks)
 
-    y_planar = np.concatenate(y_planar_list)
-    g_planar = np.vstack(g_planar_list)
-    sig_planar = np.concatenate(sig_planar_list)
-
-    y_orth = np.concatenate(y_orth_list)
-    g_orth = np.vstack(g_orth_list)
-    sig_orth = np.concatenate(sig_orth_list)
-
-    curr_orth_rmse = float(np.sqrt(np.mean((y_orth - np.mean(g_orth, axis=1)) ** 2)))
-    if curr_orth_rmse <= target_orth_rmse:
+    curr_orth_rmse = float(np.sqrt(np.mean((y_vec[orth_mask] - np.mean(g_mat[orth_mask], axis=1)) ** 2)))
+    alpha_opt = hydro.morozov_inflation(g_mat, y_vec, sig_vec, target_orth_rmse, eval_mask=orth_mask)
+    if alpha_opt is None:
         return u_ens.copy(), curr_orth_rmse
 
-    n_pl = len(y_planar)
-    y_vec = np.concatenate([y_planar, y_orth])
-    g_mat = np.vstack([g_planar, g_orth])
-    sig_vec = np.concatenate([sig_planar, sig_orth])
-
-    g_mean = np.mean(g_mat, axis=1, keepdims=True)
-    g_anom = (g_mat - g_mean) / np.sqrt(n_j - 1.0)
-    u_svd, s_svd, vt_svd = np.linalg.svd(g_anom / sig_vec[:, None], full_matrices=False)
-    r_std = (y_vec - g_mean[:, 0]) / sig_vec
-    g_orth_anom = g_anom[n_pl:, :]
-    resid_orth_0 = y_orth - g_mean[n_pl:, 0]
-
-    def _pred_orth_rmse(alpha_val: float) -> float:
-        gain = s_svd / (alpha_val + s_svd**2)
-        delta_orth = g_orth_anom @ (vt_svd.T @ (gain * (u_svd.T @ r_std)))
-        return float(np.sqrt(np.mean((resid_orth_0 - delta_orth) ** 2)))
-
-    if _pred_orth_rmse(1.0) >= target_orth_rmse:
-        alpha_opt = 1.0
-    else:
-        lo_a, hi_a = 1.0, 1e5
-        for _ in range(50):
-            mid_a = 0.5 * (lo_a + hi_a)
-            if _pred_orth_rmse(mid_a) < target_orth_rmse:
-                lo_a = mid_a
-            else:
-                hi_a = mid_a
-        alpha_opt = 0.5 * (lo_a + hi_a)
-
-    u_next = subspace_eki_update(u_ens, g_mat, y_vec, sig_vec, alpha=alpha_opt, seed=seed)
+    u_next = hydro.eki_update(u_ens, g_mat, y_vec, sig_vec, alpha=alpha_opt, rng=seed)
     return u_next, curr_orth_rmse
 
 
@@ -452,14 +393,9 @@ def _compute_swot_orth_rmse(
         bin_indices = [g_idx[str(b)] for b in grp["bin_id"]]
         sim_mean = np.mean(np.column_stack([r.stage[ti, bin_indices] for r in results]), axis=1)
         obs_v = grp["wse_egm08_m"].to_numpy(dtype=np.float64)
-        xtrk_km = (
-            grp["xtrk_km"].to_numpy(dtype=np.float64)
-            if "xtrk_km" in grp.columns
-            else np.zeros(len(grp), dtype=np.float64)
-        )
-        q_pl = _planar_pass_basis(xtrk_km)
-        err_orth = (sim_mean - q_pl @ (q_pl.T @ sim_mean)) - (obs_v - q_pl @ (q_pl.T @ obs_v))
-        sq_errs.append(err_orth**2)
+        xtrk_m = grp["xtrk_km"].to_numpy(dtype=np.float64) * 1000.0 if "xtrk_km" in grp.columns else None
+        gp, yp, _, orth_slice = hydro.project_swath_observations(sim_mean[:, None], obs_v, 1.0, xtrk_m=xtrk_m)
+        sq_errs.append((gp[orth_slice, 0] - yp[orth_slice]) ** 2)
     return float(np.sqrt(np.mean(np.concatenate(sq_errs))))
 
 
@@ -570,10 +506,15 @@ def _build_mainstem_profile_df(
     df_prof = pd.DataFrame(rows).sort_values("river_km").reset_index(drop=True)
     valid = df_prof["swot_egm08_m"].notna()
     if int(valid.sum()) >= 3:
-        xt_v = df_prof.loc[valid, "xtrk_km"].to_numpy(dtype=np.float64)
-        q_pl = _planar_pass_basis(xt_v)
+        xt_m = df_prof.loc[valid, "xtrk_km"].to_numpy(dtype=np.float64) * 1000.0
         diff_v = (df_prof.loc[valid, "post_mean_m"] - df_prof.loc[valid, "swot_egm08_m"]).to_numpy(dtype=np.float64)
-        planar_fit = q_pl @ (q_pl.T @ diff_v)
+        _, diff_proj, _, orth_slice = hydro.project_swath_observations(
+            np.zeros((len(diff_v), 1), dtype=np.float64),
+            diff_v,
+            1.0,
+            xtrk_m=xt_m,
+        )
+        planar_fit = diff_v - diff_proj[orth_slice]
         aligned = np.full(len(df_prof), np.nan, dtype=np.float64)
         aligned[np.flatnonzero(valid.to_numpy())] = (
             df_prof.loc[valid, "swot_egm08_m"].to_numpy(dtype=np.float64) + planar_fit
@@ -977,7 +918,7 @@ def run_real_swot_eki_benchmark(
         extra_series_dir=ext_dir,
         extra_gauges=swot_gauges_gdf,
     )
-    macro_edges = decompose_macro_edges(core_sub)
+    macro_edges = hydro.decompose_macro_edges(core_sub, reach_col="comid")
     cid_to_macro = {cid: m_idx for m_idx, cids in enumerate(macro_edges) for cid in cids}
 
     net_base.warm_start()
