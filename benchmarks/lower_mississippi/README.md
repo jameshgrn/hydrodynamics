@@ -53,3 +53,13 @@ uv run python -B benchmarks/lower_mississippi/video.py "$out"
 ```
 
 `survey.json` records the CoNED tile names, local survey sheets, and gauge chainage. Each case writes its own geometry and setup to `cells.csv` and `case.json`. The diagnostic outputs include `diagnostics.json`, daily `gauge_comparison.csv`, and `pilottown_comparison.csv`. The animation is `lower_mississippi_2025.mp4`.
+
+## Blind Real-SWOT ES-MDA Inversion (`swot_real_inversion.py`)
+
+`benchmarks/lower_mississippi/swot_real_inversion.py` withholds all CoNED/eHydro bathymetry and all interior gauges over the 152-day December 18, 2024 – May 19, 2025 window (`Q = 5,741 -> 35,396 m³/s`), assimilating only 40 Collection-D SWOT `L2_HR_RiverSP_Node` overpasses (`925` 5-km `EGM2008` super-observations, `DOI: 10.5067/SWOT-RIVERSP-D`), static SWORD/GRWL prior widths, Baton Rouge hourly inflow (`USGS 07374000`), and NOAA Pilots Station East hourly Gulf stage (`8760922`) across 4 geometric ES-MDA rounds (`96` ensemble members per round on Metal):
+
+```sh
+uv run python benchmarks/lower_mississippi/swot_real_inversion.py
+```
+
+Starting from a spatially flat `14.0 m` low-flow hydraulic depth prior everywhere along the `392 km` corridor, the SWOT-only Saint-Venant posterior recovers the submerged Nittrouer M1 backwater scour trough at Belle Chasse (`19.6 ± 0.7 m` vs. `21.1 m` USGS ADCP and `20.0 m` CoNED/eHydro, where normal-flow pair inversion predicts `11.1 m`) and predicts 3,317 hours of withheld Belle Chasse continuous stage to `16.1 cm` RMSE (`NSE = 0.97`) and ADVM discharge to `1,047 m³/s` RMSE (`NSE = 0.98`).
