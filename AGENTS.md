@@ -85,6 +85,22 @@ con.sql("SELECT run_id, gauge, MAX(stage_m) FROM ens GROUP BY run_id, gauge").sh
 ```
 Supported `sweep_ensemble` parameter columns: `run_id`, `manning_scale`, `manning`, `manning:<reach>`, `bed_offset`, `bed_offset:<reach>`, `width_scale`, `width_scale:<reach>`, `inflow_scale`, `boundary_scale:<reach>:<end>`, `lateral_scale`, `source_scale:<name>`.
 
+### 4. Ensemble Kalman & SWOT Swath Inversion (`eki_update` / `project_swath_observations`)
+
+Assimilate gauge or satellite water-surface elevation (`WSE`) observations across batched `solve_ensemble` runs:
+
+```python
+macro_edges = hydro.decompose_macro_edges(reaches_df)  # Maximal degree-2 chains between junctions/ports
+
+# Project single-pass SWOT WSE into (bias, xtrk_roll) nuisance modes + roll-free orthogonal WSE:
+g_proj, y_proj, sig_proj, orth_slice = hydro.project_swath_observations(
+    g_pass, y_pass, sigma_orth=0.05, xtrk_m=xtrk_dist_m, sigma_bias=0.16, sigma_roll_per_10km=0.14
+)
+alpha = hydro.morozov_inflation(g_proj, y_proj, sig_proj, target_rmse=0.06, eval_mask=orth_slice)
+if alpha is not None:
+    u_ens = hydro.eki_update(u_ens, g_proj, y_proj, sig_proj, alpha=alpha, svd_tol=0.0, rng=42)
+```
+
 ## JSON CLI & MCP Server
 
 ```sh

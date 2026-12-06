@@ -533,39 +533,6 @@ def extract_swot_predictions(
     return ((1.0 - w1)[None, :] * s0 + w1[None, :] * s1).T
 
 
-def es_mda_update(
-    u_ens: np.ndarray,
-    y_pred: np.ndarray,
-    y_obs: np.ndarray,
-    obs_sigma: np.ndarray,
-    alpha: float,
-    rng: np.random.Generator,
-) -> np.ndarray:
-    """Subspace-regularized ES-MDA Kalman update with heteroscedastic observation errors."""
-    n_par, n_ens = u_ens.shape
-    n_obs = y_obs.shape[0]
-    u_mean = np.mean(u_ens, axis=1, keepdims=True)
-    y_mean = np.mean(y_pred, axis=1, keepdims=True)
-    du = (u_ens - u_mean) / np.sqrt(n_ens - 1.0)
-    dy = (y_pred - y_mean) / np.sqrt(n_ens - 1.0)
-
-    s_vec = np.sqrt(alpha) * obs_sigma[:, None]
-    y_pert = y_obs[:, None] + s_vec * rng.standard_normal((n_obs, n_ens))
-    innov_scaled = (y_pert - y_pred) / s_vec
-    dy_scaled = dy / s_vec
-
-    u_svd, sing, _ = np.linalg.svd(dy_scaled, full_matrices=False)
-    keep = sing > 0.05 * sing[0]
-    u_k = u_svd[:, keep]
-    s_k = sing[keep]
-    proj = u_k.T @ innov_scaled
-    weighted = u_k @ (proj / (s_k[:, None] ** 2 + 1.0))
-    gain_applied = dy_scaled.T @ weighted
-    assert du.shape == (n_par, n_ens)
-    delta_u = np.clip(du @ gain_applied, -1.6, 1.6)
-    return u_ens + delta_u
-
-
 def nse_score(sim: np.ndarray, obs: np.ndarray) -> float:
     mask = np.isfinite(obs) & np.isfinite(sim)
     s_m = sim[mask]
@@ -944,13 +911,15 @@ def main() -> None:
         )
 
         if step < n_rounds:
-            u_ens = es_mda_update(
+            u_ens = hydro.eki_update(
                 u_ens,
                 y_pred,
                 inp["obs_wse"],
                 inp["obs_sigma"],
-                float(alphas[step]),
-                rng,
+                alpha=float(alphas[step]),
+                svd_tol=0.05,
+                max_step=1.6,
+                rng=rng,
             )
 
     assert (

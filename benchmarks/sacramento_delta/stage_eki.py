@@ -20,7 +20,6 @@ recover **blind** 15-minute branch discharges across a multi-loop tidal delta:
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
 from datetime import timedelta
 import json
 from pathlib import Path
@@ -53,101 +52,6 @@ EVAL_Q_IDS: tuple[str, ...] = (*HOLDOUT_IDS, "USGS-11455420")
 MOROZOV_STRUCTURAL_RMSE_M: float = 0.098
 
 
-def decompose_macro_edges(core_df: pd.DataFrame) -> list[list[int]]:
-    """Decompose a directed channel graph into maximal degree-2 chains (topological macro-edges)."""
-    if core_df.empty:
-        return []
-    deg: dict[int, int] = defaultdict(int)
-    out_edges: dict[int, list[tuple[int, int]]] = defaultdict(list)
-    in_edges: dict[int, list[tuple[int, int]]] = defaultdict(list)
-    for _, row in core_df.iterrows():
-        cid = int(row["comid"])
-        u, v = int(row["from_node"]), int(row["to_node"])
-        deg[u] += 1
-        deg[v] += 1
-        out_edges[u].append((v, cid))
-        in_edges[v].append((u, cid))
-
-    for u_key in out_edges:
-        out_edges[u_key].sort(key=lambda item: item[1])
-
-    visited: set[int] = set()
-    chains: list[list[int]] = []
-    junction_nodes = sorted(n for n, d in deg.items() if d != 2 or len(in_edges[n]) != 1 or len(out_edges[n]) != 1)
-    for start_n in junction_nodes:
-        for nxt_n, first_cid in out_edges.get(start_n, ()):
-            if first_cid in visited:
-                continue
-            chain = [first_cid]
-            visited.add(first_cid)
-            cur = nxt_n
-            while deg[cur] == 2 and len(in_edges[cur]) == 1 and len(out_edges[cur]) == 1:
-                nxt2, cid2 = out_edges[cur][0]
-                if cid2 in visited:
-                    break
-                chain.append(cid2)
-                visited.add(cid2)
-                cur = nxt2
-            chains.append(chain)
-
-    # Fallback for any isolated pure cycle with all degree-2 vertices
-    for _, row in core_df.sort_values("comid").iterrows():
-        cid0 = int(row["comid"])
-        if cid0 in visited:
-            continue
-        chain = [cid0]
-        visited.add(cid0)
-        cur = int(row["to_node"])
-        while len(out_edges[cur]) == 1:
-            nxt2, cid2 = out_edges[cur][0]
-            if cid2 in visited:
-                break
-            chain.append(cid2)
-            visited.add(cid2)
-            cur = nxt2
-        chains.append(chain)
-
-    return chains
-
-
-def subspace_eki_update(
-    u_ens: np.ndarray,
-    g_ens: np.ndarray,
-    y_obs: np.ndarray,
-    sigma_vec: np.ndarray,
-    *,
-    alpha: float = 1.0,
-    perturb_observations: bool = True,
-    seed: int = 0,
-) -> np.ndarray:
-    """Perform an exact J x J ensemble-subspace Kalman update with inflation factor `alpha`."""
-    if alpha <= 0.0:
-        raise ValueError(f"Inflation factor alpha must be positive, got {alpha}")
-    n_m, n_j = g_ens.shape
-    if u_ens.shape[1] != n_j:
-        raise ValueError(f"Ensemble size mismatch: u_ens has {u_ens.shape[1]} cols, g_ens has {n_j}")
-    if y_obs.shape != (n_m,) or sigma_vec.shape != (n_m,):
-        raise ValueError(f"Observation shape mismatch: expected ({n_m},), got {y_obs.shape} and {sigma_vec.shape}")
-    if n_j < 2:
-        raise ValueError("Ensemble Kalman update requires at least 2 ensemble members")
-
-    u_mean = np.mean(u_ens, axis=1, keepdims=True)
-    g_mean = np.mean(g_ens, axis=1, keepdims=True)
-    u_anom = (u_ens - u_mean) / np.sqrt(n_j - 1.0)
-    g_anom = (g_ens - g_mean) / np.sqrt(n_j - 1.0)
-
-    scale = np.sqrt(alpha) * sigma_vec
-    g_tilde = g_anom / scale[:, None]
-    if perturb_observations:
-        rng = np.random.default_rng(seed)
-        noise = scale[:, None] * rng.standard_normal((n_m, n_j))
-    else:
-        noise = np.zeros((n_m, n_j), dtype=np.float64)
-    r_tilde = (y_obs[:, None] + noise - g_ens) / scale[:, None]
-    lhs = np.eye(n_j, dtype=np.float64) + g_tilde.T @ g_tilde
-    return u_ens + u_anom @ np.linalg.solve(lhs, g_tilde.T @ r_tilde)
-
-
 def orthogonal_swot_eki_update(
     u_ens: np.ndarray,
     sim_stage_passes: np.ndarray,
@@ -158,55 +62,38 @@ def orthogonal_swot_eki_update(
     target_diff_rmse: float = 0.043,
     seed: int = 101,
 ) -> np.ndarray:
-    """Assimilate SWOT pass WSE snapshots via scene-mean + cross-gauge head-drop decomposition.
-
-    Separating pass-mean WSE (affected by ~10 cm KaRIn cross-track roll/phase bias) from
-    within-pass spatial WSE differences (~3.5 cm relative precision) cancels roll bias in
-    differential head gradients that govern distributary flow partitioning.
-    """
-    n_g, n_p, n_j = sim_stage_passes.shape
+    """Assimilate multi-pass WSE snapshots via `hydro` planar projection + Morozov inflation."""
+    n_g, n_p, _ = sim_stage_passes.shape
     if obs_stage_passes.shape != (n_g, n_p):
         raise ValueError(f"Expected obs_stage_passes shape {(n_g, n_p)}, got {obs_stage_passes.shape}")
 
-    y_common = np.mean(obs_stage_passes, axis=0)
-    y_diff = (obs_stage_passes - y_common[None, :]).reshape(-1)
+    g_parts: list[np.ndarray] = []
+    y_parts: list[np.ndarray] = []
+    sig_parts: list[np.ndarray] = []
+    orth_masks: list[np.ndarray] = []
+    for p_idx in range(n_p):
+        gp, yp, sp, orth_slice = hydro.project_swath_observations(
+            sim_stage_passes[:, p_idx, :],
+            obs_stage_passes[:, p_idx],
+            sigma_diff,
+            sigma_bias=sigma_common,
+        )
+        mask = np.zeros(len(yp), dtype=bool)
+        mask[orth_slice] = True
+        g_parts.append(gp)
+        y_parts.append(yp)
+        sig_parts.append(sp)
+        orth_masks.append(mask)
 
-    g_common = np.mean(sim_stage_passes, axis=0)  # (n_p, n_j)
-    g_diff = (sim_stage_passes - g_common[None, :, :]).reshape(n_g * n_p, n_j)
+    g_mat = np.vstack(g_parts)
+    y_vec = np.concatenate(y_parts)
+    sig_vec = np.concatenate(sig_parts)
+    orth_mask = np.concatenate(orth_masks)
 
-    curr_diff_rmse = float(np.sqrt(np.mean((y_diff - np.mean(g_diff, axis=1)) ** 2)))
-    if curr_diff_rmse <= target_diff_rmse:
+    alpha_opt = hydro.morozov_inflation(g_mat, y_vec, sig_vec, target_diff_rmse, eval_mask=orth_mask)
+    if alpha_opt is None:
         return u_ens.copy()
-
-    y_vec = np.concatenate([y_common, y_diff])
-    g_mat = np.vstack([g_common, g_diff])
-    sig_vec = np.concatenate([np.full(n_p, sigma_common), np.full(n_g * n_p, sigma_diff)])
-
-    g_mean = np.mean(g_mat, axis=1, keepdims=True)
-    g_anom = (g_mat - g_mean) / np.sqrt(n_j - 1.0)
-    u_svd, s_svd, vt_svd = np.linalg.svd(g_anom / sig_vec[:, None], full_matrices=False)
-    r_std = (y_vec - g_mean[:, 0]) / sig_vec
-    g_diff_anom = g_anom[n_p:, :]
-    resid_diff_0 = y_diff - g_mean[n_p:, 0]
-
-    def _pred_diff_rmse(alpha_val: float) -> float:
-        gain = s_svd / (alpha_val + s_svd**2)
-        delta_diff = g_diff_anom @ (vt_svd.T @ (gain * (u_svd.T @ r_std)))
-        return float(np.sqrt(np.mean((resid_diff_0 - delta_diff) ** 2)))
-
-    if _pred_diff_rmse(1.0) >= target_diff_rmse:
-        alpha_opt = 1.0
-    else:
-        lo_a, hi_a = 1.0, 1e5
-        for _ in range(50):
-            mid_a = 0.5 * (lo_a + hi_a)
-            if _pred_diff_rmse(mid_a) < target_diff_rmse:
-                lo_a = mid_a
-            else:
-                hi_a = mid_a
-        alpha_opt = 0.5 * (lo_a + hi_a)
-
-    return subspace_eki_update(u_ens, g_mat, y_vec, sig_vec, alpha=alpha_opt, seed=seed)
+    return hydro.eki_update(u_ens, g_mat, y_vec, sig_vec, alpha=alpha_opt, rng=seed)
 
 
 def _summarize_ensemble(
@@ -490,7 +377,7 @@ def run_stage_eki_benchmark(
     t0 = time.perf_counter()
     net_base, rgdf_base, _, grid, obs_q, obs_wse, _ = build_sacramento_delta_case(cache_dir)
     core_sub = rgdf_base[~rgdf_base["is_shunt"]]
-    macro_edges = decompose_macro_edges(core_sub)
+    macro_edges = hydro.decompose_macro_edges(core_sub, reach_col="comid")
     cid_to_macro = {cid: m_idx for m_idx, cids in enumerate(macro_edges) for cid in cids}
 
     net_base.warm_start()
